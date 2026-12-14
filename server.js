@@ -48,7 +48,10 @@ const RETRY_MAX_MS = 60 * 1000;
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
-const NICK_CMD_RE = /^\s*[!/]nick\s+@?(\S+)\s*$/i;
+// Aceita "!nick Nick" mesmo com texto antes ou depois.
+const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
+const VERSION_TAG = 'ponte-v3';
+const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
 function log(...args) {
@@ -107,6 +110,7 @@ function createRoom(code) {
     events: [],
     users: new Map(),
     seenWebhook: new Set(),
+    stats: { frames: 0, messages: 0, chats: 0 },
     closed: false,
   };
 }
@@ -180,17 +184,40 @@ function senderId(data) {
 }
 
 function onChat(room, data) {
-  const match = NICK_CMD_RE.exec(String((data && (data.content || data.comment)) || ''));
-  if (!match) return;
+  // NFKC converte o "！" de alguns teclados em "!"; remove tambem caracteres invisiveis.
+  const text = String((data && (data.content || data.comment)) || '')
+    .normalize('NFKC')
+    .replace(/[​-‏⁠﻿]/g, '');
+
+  room.stats.chats += 1;
+  if (room.stats.chats <= CHAT_SAMPLE) {
+    console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
+  }
+
+  const match = NICK_CMD_RE.exec(text);
+  if (!match) {
+    if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
+    return;
+  }
   const nick = match[1];
-  if (!ROBLOX_NICK_RE.test(nick)) return;
+  if (!ROBLOX_NICK_RE.test(nick)) {
+    console.log(`[!nick ignorado] nick invalido: ${JSON.stringify(nick)}`);
+    return;
+  }
 
   const user = getUser(room, senderId(data));
-  if (!user) return;
+  if (!user) {
+    console.log(`[!nick ignorado] usuario nao identificado (nick ${nick})`);
+    return;
+  }
 
   const now = Date.now();
-  if (user.robloxNick && now - user.lastNickAt < NICK_COOLDOWN_MS) return; // anti-spam
+  if (user.robloxNick && now - user.lastNickAt < NICK_COOLDOWN_MS) {
+    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 5 min (nick ${nick})`);
+    return;
+  }
 
+  console.log(`[!nick] @${senderId(data)} -> ${nick}`);
   user.robloxNick = nick;
   user.lastNickAt = now;
 
@@ -203,16 +230,23 @@ function onChat(room, data) {
 
 function onGift(room, data) {
   if (!data) return;
-  // Presente em sequencia (rosas etc.): so conta quando a sequencia termina.
   const gift = data.gift || data.extendedGiftInfo || {};
+  // Presente em sequencia (rosas etc.): so conta quando a sequencia termina.
   if (gift.type === 1 && !data.repeatEnd) return;
 
   const diamonds = Number(gift.diamondCount || gift.diamond_count) * (Number(data.repeatCount) || 1);
-  if (!Number.isFinite(diamonds) || diamonds <= 0) return;
+  if (!Number.isFinite(diamonds) || diamonds <= 0) {
+    console.log(`[presente ignorado] sem valor em diamantes (giftId ${data.giftId})`);
+    return;
+  }
 
   const user = getUser(room, senderId(data));
   if (!user) return;
 
+  console.log(
+    `[presente] @${senderId(data)}: ${gift.name || data.giftId} = ${diamonds} diamantes` +
+      ` | nick: ${user.robloxNick || '(ainda sem !nick)'}`
+  );
   user.balance += diamonds;
   settleUser(room, user);
 }
@@ -231,6 +265,15 @@ async function connectRoom(room) {
 
   const current = () => !room.closed && room.connGen === gen;
 
+  room.stats = { frames: 0, messages: 0, chats: 0 };
+
+  // Contadores de diagnostico: mostram se o TikTok esta mandando dados.
+  conn.on('websocketData', () => {
+    if (current()) room.stats.frames += 1;
+  });
+  conn.on('decodedData', () => {
+    if (current()) room.stats.messages += 1;
+  });
   conn.on('chat', (data) => {
     if (current()) onChat(room, data);
   });
@@ -466,6 +509,16 @@ const sweeper = setInterval(() => {
 }, SWEEP_MS);
 sweeper.unref();
 
+// A cada minuto, resume o que chegou de cada live conectada.
+const reporter = setInterval(() => {
+  for (const room of rooms.values()) {
+    const { frames, messages, chats } = room.stats;
+    const state = room.conn ? 'conectada' : 'desconectada';
+    log(`[sala ${room.code}] @${room.tiktok} ${state}: pacotes=${frames} mensagens=${messages} chats=${chats}`);
+  }
+}, 60 * 1000);
+reporter.unref();
+
 // ============ ESTABILIDADE ============
 process.on('unhandledRejection', (reason) => {
   log('unhandledRejection:', reason && reason.message ? reason.message : reason);
@@ -475,13 +528,14 @@ process.on('uncaughtException', (err) => {
 });
 
 const server = app.listen(PORT, '0.0.0.0', () => {
-  log(`Servidor Ponte Roblox ouvindo na porta ${PORT}${BRIDGE_KEY ? ' (com chave)' : ' (sem chave)'}`);
+  log(`Servidor Ponte Roblox [${VERSION_TAG}] ouvindo na porta ${PORT}${BRIDGE_KEY ? ' (com chave)' : ' (sem chave)'}`);
   log(SIGN_API_KEY ? 'Chave da Euler Stream carregada' : 'AVISO: SIGN_API_KEY nao definida');
 });
 
 function shutdown() {
   log('encerrando...');
   clearInterval(sweeper);
+  clearInterval(reporter);
   for (const room of Array.from(rooms.values())) closeRoom(room, 'servidor desligando');
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
