@@ -35,7 +35,7 @@ if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
 
 const IDLE_MS = 3 * 60 * 1000; // sala sem polling do Roblox por 3 min e encerrada
 const SWEEP_MS = 30 * 1000; // frequencia da limpeza de salas ociosas
-const NICK_COOLDOWN_MS = 5 * 60 * 1000; // cooldown do !nick por usuario do TikTok
+const NICK_COOLDOWN_MS = 90 * 1000; // cooldown do !nick por usuario do TikTok
 const MAX_EVENTS_PER_RESPONSE = 10;
 const MAX_BUFFERED_EVENTS = 200;
 const MAX_USERS_PER_ROOM = 5000;
@@ -48,9 +48,12 @@ const RETRY_MAX_MS = 60 * 1000;
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
-// Aceita "!nick Nick" mesmo com texto antes ou depois.
+// "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
 const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
-const VERSION_TAG = 'ponte-v3';
+// Sem "!" ("nick Nick" ou "nick: Nick") so vale se for o comentario inteiro,
+// para frases como "nick muito bom" nao entrarem na fila.
+const NICK_PLAIN_RE = /^\s*nick(?:\s*:\s*|\s+)@?(\S+)\s*$/i;
+const VERSION_TAG = 'ponte-v4';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -194,7 +197,7 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
-  const match = NICK_CMD_RE.exec(text);
+  const match = NICK_CMD_RE.exec(text) || NICK_PLAIN_RE.exec(text);
   if (!match) {
     if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
     return;
@@ -212,8 +215,10 @@ function onChat(room, data) {
   }
 
   const now = Date.now();
-  if (user.robloxNick && now - user.lastNickAt < NICK_COOLDOWN_MS) {
-    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 5 min (nick ${nick})`);
+  // O dono da live pode trocar de nick sem esperar (util para testes).
+  const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
+  if (!isStreamer && user.robloxNick && now - user.lastNickAt < NICK_COOLDOWN_MS) {
+    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 90 s (nick ${nick})`);
     return;
   }
 
