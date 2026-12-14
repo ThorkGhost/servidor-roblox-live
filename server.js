@@ -17,16 +17,21 @@
  *   BRIDGE_KEY  se definida, toda chamada precisa de ?key=SUA_CHAVE na URL
  *               (use a mesma URL com ?key=... no Roblox e no webhook do LivePix)
  *   MAX_ROOMS   maximo de salas simultaneas (padrao 20)
+ *   SIGN_API_KEY  chave da Euler Stream (evita o erro 403 "Failed to sign request")
  */
 
 const crypto = require('crypto');
 const express = require('express');
-const { WebcastPushConnection } = require('tiktok-live-connector');
+const { TikTokLiveConnection, SignConfig } = require('tiktok-live-connector');
 
 // ============ CONFIGURACAO ============
 const PORT = Number(process.env.PORT) || 3000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
 const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 20;
+const SIGN_API_KEY = String(process.env.SIGN_API_KEY || '').trim();
+
+// Chave de assinatura da Euler Stream, definida antes de criar qualquer conexao.
+if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
 
 const IDLE_MS = 3 * 60 * 1000; // sala sem polling do Roblox por 3 min e encerrada
 const SWEEP_MS = 30 * 1000; // frequencia da limpeza de salas ociosas
@@ -68,7 +73,7 @@ function safeDisconnect(conn) {
   try {
     conn.removeAllListeners();
     conn.on('error', () => {}); // evita excecao de 'error' sem ouvinte apos remover os listeners
-    conn.disconnect();
+    Promise.resolve(conn.disconnect()).catch(() => {});
   } catch (err) {
     // ignora: a conexao ja pode estar fechada
   }
@@ -168,13 +173,19 @@ function settleUser(room, user) {
 }
 
 // ============ TIKTOK ============
+// O @ de quem enviou (na versao 2.x vem em data.user.displayId).
+function senderId(data) {
+  const user = (data && data.user) || {};
+  return user.displayId || user.uniqueId || (data && data.uniqueId) || user.id;
+}
+
 function onChat(room, data) {
-  const match = NICK_CMD_RE.exec(String((data && data.comment) || ''));
+  const match = NICK_CMD_RE.exec(String((data && (data.content || data.comment)) || ''));
   if (!match) return;
   const nick = match[1];
   if (!ROBLOX_NICK_RE.test(nick)) return;
 
-  const user = getUser(room, data.uniqueId);
+  const user = getUser(room, senderId(data));
   if (!user) return;
 
   const now = Date.now();
@@ -193,12 +204,13 @@ function onChat(room, data) {
 function onGift(room, data) {
   if (!data) return;
   // Presente em sequencia (rosas etc.): so conta quando a sequencia termina.
-  if (data.giftType === 1 && !data.repeatEnd) return;
+  const gift = data.gift || data.extendedGiftInfo || {};
+  if (gift.type === 1 && !data.repeatEnd) return;
 
-  const diamonds = Number(data.diamondCount) * (Number(data.repeatCount) || 1);
+  const diamonds = Number(gift.diamondCount || gift.diamond_count) * (Number(data.repeatCount) || 1);
   if (!Number.isFinite(diamonds) || diamonds <= 0) return;
 
-  const user = getUser(room, data.uniqueId);
+  const user = getUser(room, senderId(data));
   if (!user) return;
 
   user.balance += diamonds;
@@ -212,9 +224,9 @@ async function connectRoom(room) {
   room.connGen += 1;
   const gen = room.connGen;
 
-  const conn = new WebcastPushConnection(handle, {
+  const conn = new TikTokLiveConnection(handle, {
     processInitialData: false,
-    enableExtendedGiftInfo: true, // necessario para vir o diamondCount dos presentes
+    signApiKey: SIGN_API_KEY || undefined,
   });
 
   const current = () => !room.closed && room.connGen === gen;
@@ -464,6 +476,7 @@ process.on('uncaughtException', (err) => {
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   log(`Servidor Ponte Roblox ouvindo na porta ${PORT}${BRIDGE_KEY ? ' (com chave)' : ' (sem chave)'}`);
+  log(SIGN_API_KEY ? 'Chave da Euler Stream carregada' : 'AVISO: SIGN_API_KEY nao definida');
 });
 
 function shutdown() {
