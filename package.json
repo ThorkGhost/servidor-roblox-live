@@ -8,10 +8,10 @@
     "start": "node server.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": "22.x"
   },
   "dependencies": {
     "express": "^4.19.2",
-    "tiktok-live-connector": "^1.2.3"
+    "tiktok-live-connector": "2.6.0"
   }
 }
