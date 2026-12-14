@@ -1,0 +1,17 @@
+{
+  "name": "servidor-ponte-roblox",
+  "version": "1.0.0",
+  "description": "Servidor Ponte: liga a Live do TikTok (e webhook do LivePix) ao jogo Roblox via polling.",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "tiktok-live-connector": "^1.2.3"
+  }
+}
