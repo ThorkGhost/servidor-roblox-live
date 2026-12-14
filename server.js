@@ -50,10 +50,7 @@ const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
 const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
-// Sem "!" ("nick Nick" ou "nick: Nick") so vale se for o comentario inteiro,
-// para frases como "nick muito bom" nao entrarem na fila.
-const NICK_PLAIN_RE = /^\s*nick(?:\s*:\s*|\s+)@?(\S+)\s*$/i;
-const VERSION_TAG = 'ponte-v4';
+const VERSION_TAG = 'ponte-v5';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -96,6 +93,8 @@ function safeDisconnect(conn) {
  * }
  */
 const rooms = new Map();
+// Salas substituidas por outra no mesmo @: roomCode -> { handle, lastPoll }
+const replaced = new Map();
 
 function createRoom(code) {
   return {
@@ -137,6 +136,16 @@ function closeRoom(room, reason) {
   room.connecting = false;
   rooms.delete(room.code);
   log(`[sala ${room.code}] encerrada (${reason}). Salas ativas: ${rooms.size}`);
+}
+
+// Um @ so pode ter uma sala: encerra as anteriores quando uma nova assume.
+function replaceRooms(code, handle) {
+  replaced.delete(code);
+  for (const other of Array.from(rooms.values())) {
+    if (other.code === code || !other.tiktok || other.tiktok.toLowerCase() !== handle) continue;
+    replaced.set(other.code, { handle, lastPoll: Date.now() });
+    closeRoom(other, `substituida pela sala ${code} no mesmo @${handle}`);
+  }
 }
 
 function pushEvent(room, nick, type) {
@@ -197,7 +206,7 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
-  const match = NICK_CMD_RE.exec(text) || NICK_PLAIN_RE.exec(text);
+  const match = NICK_CMD_RE.exec(text);
   if (!match) {
     if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
     return;
@@ -356,6 +365,20 @@ function handlePoll(req, res) {
   if (!Number.isFinite(goal) || goal < 1) goal = DEFAULT_GOAL;
   if (goal > MAX_GOAL) goal = MAX_GOAL;
 
+  const key = handle.toLowerCase();
+
+  // Uma sala ja substituida que continua consultando nao pode derrubar a nova.
+  const old = replaced.get(code);
+  if (old && old.handle === key) {
+    old.lastPoll = Date.now();
+    return fail(res, 'sala substituida por outra mais nova');
+  }
+
+  const existing = rooms.get(code);
+  if (!existing || !existing.tiktok || existing.tiktok.toLowerCase() !== key) {
+    replaceRooms(code, key);
+  }
+
   const room = getRoom(code, true);
   if (!room) return fail(res, 'limite de salas atingido');
 
@@ -510,6 +533,9 @@ const sweeper = setInterval(() => {
     if (now - room.lastPoll > IDLE_MS) {
       closeRoom(room, 'sem polling do Roblox ha mais de 3 minutos');
     }
+  }
+  for (const [code, old] of replaced) {
+    if (now - old.lastPoll > IDLE_MS) replaced.delete(code);
   }
 }, SWEEP_MS);
 sweeper.unref();
