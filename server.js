@@ -8,9 +8,14 @@
  * os nicks novos para a fila (Comum ou VIP).
  *
  * Contrato com o Roblox (LiveBridge):
- *   Recebe:  { "roomCode": "2QMQ-Y7BJ", "tiktok": "streamer", "goal": 15, "cursor": null }
+ *   Recebe:  { "roomCode": "2QMQ-Y7BJ", "tiktok": "streamer", "cursor": null,
+ *              "goal": 15, "goalMid": 50, "goalHigh": 100,
+ *              "votingActive": false, "queue": ["NickNaFila"] }   // queue e opcional
  *   Devolve: { "ok": true, "cursor": "novo_cursor",
- *              "events": [ { "id": "evt_1", "nick": "NickRoblox", "type": "Comum" } ] }
+ *              "events": [ { "id": "evt_1", "nick": "N", "type": "Comum|VIP|VIP_Raio|VIP_Portal" },
+ *                          { "id": "evt_2", "nick": "Novo", "oldNick": "Antigo", "type": "UpdateNick" } ],
+ *              "topLike": { "nick": "N", "count": 10 }, "topGift": null, "topSupremo": null,
+ *              "votes": { "approve": 0, "reject": 0 } }
  *
  * Variaveis de ambiente (todas opcionais):
  *   PORT        porta (o Render define sozinho)
@@ -35,12 +40,16 @@ if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
 
 const IDLE_MS = 3 * 60 * 1000; // sala sem polling do Roblox por 3 min e encerrada
 const SWEEP_MS = 30 * 1000; // frequencia da limpeza de salas ociosas
-const NICK_COOLDOWN_MS = 90 * 1000; // cooldown do !nick por usuario do TikTok
+const NICK_COOLDOWN_MS = 120 * 1000; // cooldown para entrar de novo na fila comum
 const MAX_EVENTS_PER_RESPONSE = 10;
 const MAX_BUFFERED_EVENTS = 200;
-const MAX_USERS_PER_ROOM = 5000;
+const MAX_USERS_PER_ROOM = 20000; // curtidas tambem registram usuarios
 const MAX_PENDING_VIP = 20;
-const DEFAULT_GOAL = 15;
+const DEFAULT_GOAL = 15; // diamantes para VIP
+const DEFAULT_GOAL_MID = 50; // VIP_Raio
+const DEFAULT_GOAL_HIGH = 100; // VIP_Portal
+const APPROVE_WORDS = new Set(['aprova', 'sim', 's', 'w', '10', 'up', 'ceu', 'céu']);
+const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', 'inferno']);
 const MAX_GOAL = 1000000;
 const RETRY_MIN_MS = 10 * 1000;
 const RETRY_MAX_MS = 60 * 1000;
@@ -50,7 +59,7 @@ const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
 const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
-const VERSION_TAG = 'ponte-v5';
+const VERSION_TAG = 'ponte-v6';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -85,10 +94,11 @@ function safeDisconnect(conn) {
 // ============ SALAS ============
 /*
  * room = {
- *   code, tiktok, goal, lastPoll,
+ *   code, tiktok, goals, lastPoll, queue, votingActive, votes, supremo,
  *   conn, connecting, connGen, nextRetryAt, retryDelay,
- *   seq, events: [ { seq, id, nick, type } ],
- *   users: Map<uniqueId, { robloxNick, balance, pendingVip, lastNickAt }>,
+ *   seq, events: [ { seq, id, nick, type, oldNick? } ],
+ *   users: Map<uniqueId, { robloxNick, progress, tier, pendingVip, hasVip,
+ *                          lastCommonAt, lastEntryAt, likes, gifts }>,
  *   seenWebhook: Set<string>
  * }
  */
@@ -100,7 +110,11 @@ function createRoom(code) {
   return {
     code,
     tiktok: null,
-    goal: DEFAULT_GOAL,
+    goals: { low: DEFAULT_GOAL, mid: DEFAULT_GOAL_MID, high: DEFAULT_GOAL_HIGH },
+    queue: null, // nicks na fila, quando o Roblox informa
+    votingActive: false,
+    votes: new Map(), // usuario do TikTok -> 'approve' | 'reject'
+    supremo: new Map(), // nick em minusculas -> { nick, count }
     lastPoll: Date.now(),
     conn: null,
     connecting: false,
@@ -148,13 +162,13 @@ function replaceRooms(code, handle) {
   }
 }
 
-function pushEvent(room, nick, type) {
+function pushEvent(room, nick, type, extra) {
   room.seq += 1;
-  room.events.push({ seq: room.seq, id: `evt_${room.seq}`, nick, type });
+  room.events.push({ seq: room.seq, id: `evt_${room.seq}`, nick, type, ...extra });
   if (room.events.length > MAX_BUFFERED_EVENTS) {
     room.events.splice(0, room.events.length - MAX_BUFFERED_EVENTS);
   }
-  log(`[sala ${room.code}] evento ${type}: ${nick}`);
+  log(`[sala ${room.code}] evento ${type}: ${extra && extra.oldNick ? `${extra.oldNick} -> ` : ''}${nick}`);
 }
 
 function getUser(room, uniqueId) {
@@ -163,29 +177,103 @@ function getUser(room, uniqueId) {
   let user = room.users.get(key);
   if (!user) {
     if (room.users.size >= MAX_USERS_PER_ROOM) return null;
-    user = { robloxNick: null, balance: 0, pendingVip: 0, lastNickAt: 0 };
+    user = {
+      robloxNick: null,
+      progress: 0, // diamantes acumulados no ciclo atual
+      tier: 0, // maior tier ja concedido no ciclo: 0, 1 (VIP) ou 2 (Raio)
+      pendingVip: [], // tipos VIP aguardando o !nick
+      hasVip: false,
+      lastCommonAt: 0,
+      lastEntryAt: 0,
+      likes: 0,
+      gifts: 0,
+    };
     room.users.set(key, user);
   }
   return user;
 }
 
-// Converte saldo em creditos VIP (descontando a meta) e entrega os que ja tem nick.
-// Retorna quantos eventos VIP foram enviados para a fila da sala.
+/*
+ * Cada tier cruzado gera uma entrada (15 VIP, 50 VIP_Raio, 100 VIP_Portal).
+ * Um presente grande gera so o tier mais alto alcancado. Ao chegar no Portal,
+ * desconta a meta e o ciclo recomeca. Retorna quantas entradas foram para a fila.
+ */
 function settleUser(room, user) {
-  const goal = room.goal;
-  while (user.balance >= goal && user.pendingVip < MAX_PENDING_VIP) {
-    user.balance -= goal;
-    user.pendingVip += 1;
+  const { low, mid, high } = room.goals;
+  while (user.pendingVip.length < MAX_PENDING_VIP) {
+    if (user.progress >= high) {
+      user.pendingVip.push('VIP_Portal');
+      user.progress -= high;
+      user.tier = 0;
+      continue;
+    }
+    const reached = user.progress >= mid ? 2 : user.progress >= low ? 1 : 0;
+    if (reached > user.tier) {
+      user.pendingVip.push(reached === 2 ? 'VIP_Raio' : 'VIP');
+      user.tier = reached;
+    }
+    break;
   }
+  if (user.pendingVip.length > 0) user.hasVip = true;
+
   let delivered = 0;
   if (user.robloxNick) {
-    while (user.pendingVip > 0) {
-      pushEvent(room, user.robloxNick, 'VIP');
-      user.pendingVip -= 1;
+    while (user.pendingVip.length > 0) {
+      pushEvent(room, user.robloxNick, user.pendingVip.shift());
+      user.lastEntryAt = Date.now();
       delivered += 1;
     }
   }
   return delivered;
+}
+
+// O espectador ainda esta esperando a vez?
+function isWaiting(room, user) {
+  const nick = user.robloxNick.toLowerCase();
+  // Evento que o Roblox ainda nao confirmou.
+  if (room.events.some((ev) => ev.nick.toLowerCase() === nick)) return true;
+  // Com a fila informada pelo Roblox, ela decide.
+  if (room.queue) return room.queue.has(nick);
+  // Sem a fila, considera esperando por 2 minutos depois da entrada.
+  return Date.now() - user.lastEntryAt < NICK_COOLDOWN_MS;
+}
+
+// ============ RANKING ============
+function topOf(totals) {
+  let best = null;
+  for (const entry of totals.values()) {
+    if (entry.count > 0 && (!best || entry.count > best.count)) best = entry;
+  }
+  return best ? { nick: best.nick, count: best.count } : null;
+}
+
+// Soma por nick o que cada conta do TikTok vinculada a ele fez.
+function topByNick(room, field) {
+  const totals = new Map();
+  for (const user of room.users.values()) {
+    if (!user.robloxNick || !user[field]) continue;
+    const key = user.robloxNick.toLowerCase();
+    const entry = totals.get(key) || { nick: user.robloxNick, count: 0 };
+    entry.count += user[field];
+    totals.set(key, entry);
+  }
+  return topOf(totals);
+}
+
+// ============ VOTACAO ============
+// So conta se o comentario inteiro for a palavra ("sim!!" vale, "acho que sim" nao).
+function countVote(room, id, text) {
+  if (!room.votingActive || !id) return;
+  const word = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const vote = APPROVE_WORDS.has(word) ? 'approve' : REJECT_WORDS.has(word) ? 'reject' : null;
+  const key = String(id).toLowerCase();
+  if (vote && !room.votes.has(key)) room.votes.set(key, vote); // vale o primeiro voto
+}
+
+function tallyVotes(room) {
+  const tally = { approve: 0, reject: 0 };
+  for (const vote of room.votes.values()) tally[vote] += 1;
+  return tally;
 }
 
 // ============ TIKTOK ============
@@ -200,6 +288,8 @@ function onChat(room, data) {
   const text = String((data && (data.content || data.comment)) || '')
     .normalize('NFKC')
     .replace(/[​-‏⁠﻿]/g, '');
+
+  countVote(room, senderId(data), text);
 
   room.stats.chats += 1;
   if (room.stats.chats <= CHAT_SAMPLE) {
@@ -224,21 +314,33 @@ function onChat(room, data) {
   }
 
   const now = Date.now();
-  // O dono da live pode trocar de nick sem esperar (util para testes).
+  const oldNick = user.robloxNick;
+
+  // Troca na mesma vaga: sem cooldown.
+  if (oldNick && isWaiting(room, user)) {
+    if (oldNick === nick) return;
+    console.log(`[!nick] @${senderId(data)} trocou ${oldNick} -> ${nick}`);
+    user.robloxNick = nick;
+    if (room.queue && room.queue.delete(oldNick.toLowerCase())) room.queue.add(nick.toLowerCase());
+    pushEvent(room, nick, 'UpdateNick', { oldNick });
+    return;
+  }
+
+  // Nova entrada: VIPs e o dono da live nao tem cooldown.
   const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
-  if (!isStreamer && user.robloxNick && now - user.lastNickAt < NICK_COOLDOWN_MS) {
-    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 90 s (nick ${nick})`);
+  if (!isStreamer && !user.hasVip && now - user.lastCommonAt < NICK_COOLDOWN_MS) {
+    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
     return;
   }
 
   console.log(`[!nick] @${senderId(data)} -> ${nick}`);
   user.robloxNick = nick;
-  user.lastNickAt = now;
 
   // Se havia credito VIP pendente, ele dispara agora e substitui a entrada comum.
-  const delivered = settleUser(room, user);
-  if (delivered === 0) {
+  if (settleUser(room, user) === 0) {
     pushEvent(room, nick, 'Comum');
+    user.lastCommonAt = now;
+    user.lastEntryAt = now;
   }
 }
 
@@ -261,8 +363,16 @@ function onGift(room, data) {
     `[presente] @${senderId(data)}: ${gift.name || data.giftId} = ${diamonds} diamantes` +
       ` | nick: ${user.robloxNick || '(ainda sem !nick)'}`
   );
-  user.balance += diamonds;
+  user.gifts += diamonds;
+  user.progress += diamonds;
   settleUser(room, user);
+}
+
+function onLike(room, data) {
+  const count = Number(data && (data.count || data.likeCount));
+  if (!Number.isFinite(count) || count <= 0) return;
+  const user = getUser(room, senderId(data));
+  if (user) user.likes += count;
 }
 
 async function connectRoom(room) {
@@ -293,6 +403,9 @@ async function connectRoom(room) {
   });
   conn.on('gift', (data) => {
     if (current()) onGift(room, data);
+  });
+  conn.on('like', (data) => {
+    if (current()) onLike(room, data);
   });
   conn.on('error', (err) => {
     if (current()) log(`[sala ${room.code}] erro TikTok @${handle}:`, err && err.message ? err.message : err);
@@ -338,6 +451,9 @@ function switchTiktok(room, handle) {
   room.conn = null;
   room.connecting = false;
   room.users = new Map();
+  room.supremo = new Map();
+  room.votes = new Map();
+  room.queue = null;
   room.nextRetryAt = 0;
   room.retryDelay = RETRY_MIN_MS;
   room.tiktok = handle;
@@ -361,9 +477,13 @@ function handlePoll(req, res) {
   const handle = String(body.tiktok || '').trim().replace(/^@+/, '');
   if (!TIKTOK_RE.test(handle)) return fail(res, 'tiktok invalido');
 
-  let goal = Math.floor(Number(body.goal));
-  if (!Number.isFinite(goal) || goal < 1) goal = DEFAULT_GOAL;
-  if (goal > MAX_GOAL) goal = MAX_GOAL;
+  const readGoal = (value, fallback) => {
+    const n = Math.floor(Number(value));
+    return Number.isFinite(n) && n >= 1 ? Math.min(n, MAX_GOAL) : fallback;
+  };
+  const low = readGoal(body.goal, DEFAULT_GOAL);
+  const mid = Math.max(low, readGoal(body.goalMid, DEFAULT_GOAL_MID));
+  const high = Math.max(mid, readGoal(body.goalHigh, DEFAULT_GOAL_HIGH));
 
   const key = handle.toLowerCase();
 
@@ -390,12 +510,16 @@ function handlePoll(req, res) {
     room.tiktok = handle;
   }
 
-  if (room.goal !== goal) {
-    room.goal = goal;
-    for (const user of room.users.values()) {
-      if (user.balance > 0) settleUser(room, user);
-    }
-  }
+  const g = room.goals;
+  const goalsChanged = g.low !== low || g.mid !== mid || g.high !== high;
+  if (goalsChanged) room.goals = { low, mid, high };
+
+  room.queue = Array.isArray(body.queue)
+    ? new Set(body.queue.slice(0, 500).map((n) => String(n).toLowerCase()))
+    : null;
+
+  room.votingActive = body.votingActive === true;
+  if (!room.votingActive) room.votes.clear();
 
   ensureConnection(room);
 
@@ -405,13 +529,22 @@ function handlePoll(req, res) {
 
   // Descarta o que o Roblox ja recebeu e devolve os proximos.
   room.events = room.events.filter((ev) => ev.seq > cursor);
+  if (goalsChanged) {
+    for (const user of room.users.values()) {
+      if (user.progress > 0) settleUser(room, user);
+    }
+  }
   const batch = room.events.slice(0, MAX_EVENTS_PER_RESPONSE);
   const newCursor = batch.length > 0 ? batch[batch.length - 1].seq : cursor;
 
   return res.status(200).json({
     ok: true,
     cursor: String(newCursor),
-    events: batch.map((ev) => ({ id: ev.id, nick: ev.nick, type: ev.type })),
+    events: batch.map((ev) => ({ id: ev.id, nick: ev.nick, oldNick: ev.oldNick, type: ev.type })),
+    topLike: topByNick(room, 'likes'),
+    topGift: topByNick(room, 'gifts'),
+    topSupremo: topOf(room.supremo),
+    votes: tallyVotes(room),
   });
 }
 
@@ -442,6 +575,27 @@ function findWebhookId(payload) {
   ];
   for (const c of candidates) {
     if (typeof c === 'string' || typeof c === 'number') return String(c);
+  }
+  return null;
+}
+
+// Valor em reais. O formato da API do LivePix (amount + currency) vem em centavos.
+const VALUE_KEYS = /^(amount|valor|value)$/i;
+
+function findValue(obj, depth) {
+  if (!obj || typeof obj !== 'object' || depth > 4) return null;
+  for (const [key, raw] of Object.entries(obj)) {
+    if (!VALUE_KEYS.test(key) || (typeof raw !== 'number' && typeof raw !== 'string')) continue;
+    let text = String(raw).replace(/[^0-9.,]/g, '');
+    if (text.includes(',')) text = text.replace(/\./g, '').replace(',', '.');
+    let value = Number(text);
+    if (!text || !Number.isFinite(value) || value <= 0) continue;
+    if (/^amount$/i.test(key) && obj.currency && Number.isInteger(raw)) value /= 100;
+    return value;
+  }
+  for (const child of Object.values(obj)) {
+    const found = findValue(child, depth + 1);
+    if (found !== null) return found;
   }
   return null;
 }
@@ -496,7 +650,17 @@ function handleWebhook(req, res) {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  pushEvent(room, nick, 'VIP');
+  const value = findValue(payload, 0);
+  const type = value >= 20 ? 'VIP_Portal' : value >= 10 ? 'VIP_Raio' : 'VIP';
+  if (value === null) {
+    log(`[sala ${code}] webhook sem valor: entrando como VIP, sem pontos`);
+  } else {
+    const key = nick.toLowerCase();
+    const entry = room.supremo.get(key) || { nick, count: 0 };
+    entry.count += Math.max(10, Math.round(value * 10));
+    room.supremo.set(key, entry);
+  }
+  pushEvent(room, nick, type);
   return res.status(200).json({ ok: true });
 }
 
