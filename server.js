@@ -9,10 +9,10 @@
  *
  * Contrato com o Roblox (LiveBridge):
  *   Recebe:  { "roomCode": "2QMQ-Y7BJ", "tiktok": "streamer", "cursor": null,
- *              "goal": 15, "goalMid": 50, "goalHigh": 100,
+ *              "goal": 15, "goalMid": 50, "goalHigh": 100, "goalGalaxy": 1000,
  *              "votingActive": false, "queue": ["NickNaFila"] }   // queue e opcional
  *   Devolve: { "ok": true, "cursor": "novo_cursor",
- *              "events": [ { "id": "evt_1", "nick": "N", "type": "Comum|VIP|VIP_Raio|VIP_Portal" },
+ *              "events": [ { "id": "evt_1", "nick": "N", "type": "Comum|VIP|VIP_Raio|VIP_Portal|VIP_Galaxia" },
  *                          { "id": "evt_2", "nick": "Novo", "oldNick": "Antigo", "type": "UpdateNick" } ],
  *              "topLike": { "nick": "N", "count": 10 }, "topGift": null, "topSupremo": null,
  *              "votes": { "approve": 0, "reject": 0 } }
@@ -23,6 +23,8 @@
  *               (use a mesma URL com ?key=... no Roblox e no webhook do LivePix)
  *   MAX_ROOMS   maximo de salas simultaneas (padrao 20)
  *   SIGN_API_KEY  chave da Euler Stream (evita o erro 403 "Failed to sign request")
+ *   LIVEPIX_CLIENT_ID, LIVEPIX_CLIENT_SECRET
+ *               credenciais OAuth2 do LivePix (sem elas o webhook responde 503)
  */
 
 const crypto = require('crypto');
@@ -34,6 +36,13 @@ const PORT = Number(process.env.PORT) || 3000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
 const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 20;
 const SIGN_API_KEY = String(process.env.SIGN_API_KEY || '').trim();
+
+const LIVEPIX_CLIENT_ID = String(process.env.LIVEPIX_CLIENT_ID || '').trim();
+const LIVEPIX_CLIENT_SECRET = String(process.env.LIVEPIX_CLIENT_SECRET || '').trim();
+const LIVEPIX_TOKEN_URL = 'https://oauth.livepix.gg/oauth2/token';
+const LIVEPIX_API_URL = 'https://api.livepix.gg/v2';
+const LIVEPIX_SCOPE = 'messages:read payments:read';
+const LIVEPIX_TIMEOUT_MS = 8 * 1000;
 
 // Chave de assinatura da Euler Stream, definida antes de criar qualquer conexao.
 if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
@@ -48,6 +57,14 @@ const MAX_PENDING_VIP = 20;
 const DEFAULT_GOAL = 15; // diamantes para VIP
 const DEFAULT_GOAL_MID = 50; // VIP_Raio
 const DEFAULT_GOAL_HIGH = 100; // VIP_Portal
+const DEFAULT_GOAL_GALAXY = 1000; // VIP_Galaxia
+// Valor minimo em reais de cada nivel no LivePix, do maior para o menor.
+const PIX_TIERS = [
+  [20, 'VIP_Galaxia'],
+  [10, 'VIP_Portal'],
+  [5, 'VIP_Raio'],
+  [2, 'VIP'],
+];
 const APPROVE_WORDS = new Set(['aprova', 'sim', 's', 'w', '10', 'up', 'ceu', 'céu']);
 const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', 'inferno']);
 const MAX_GOAL = 1000000;
@@ -59,7 +76,7 @@ const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
 const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
-const VERSION_TAG = 'ponte-v6';
+const VERSION_TAG = 'ponte-v7';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -99,7 +116,7 @@ function safeDisconnect(conn) {
  *   seq, events: [ { seq, id, nick, type, oldNick? } ],
  *   users: Map<uniqueId, { robloxNick, progress, tier, pendingVip, hasVip,
  *                          lastCommonAt, lastEntryAt, likes, gifts }>,
- *   seenWebhook: Set<string>
+ *   seenWebhook: Set<string>, pendingWebhook: Set<string>
  * }
  */
 const rooms = new Map();
@@ -110,7 +127,12 @@ function createRoom(code) {
   return {
     code,
     tiktok: null,
-    goals: { low: DEFAULT_GOAL, mid: DEFAULT_GOAL_MID, high: DEFAULT_GOAL_HIGH },
+    goals: {
+      low: DEFAULT_GOAL,
+      mid: DEFAULT_GOAL_MID,
+      high: DEFAULT_GOAL_HIGH,
+      galaxy: DEFAULT_GOAL_GALAXY,
+    },
     queue: null, // nicks na fila, quando o Roblox informa
     votingActive: false,
     votes: new Map(), // usuario do TikTok -> 'approve' | 'reject'
@@ -126,6 +148,7 @@ function createRoom(code) {
     events: [],
     users: new Map(),
     seenWebhook: new Set(),
+    pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
     closed: false,
   };
@@ -180,7 +203,7 @@ function getUser(room, uniqueId) {
     user = {
       robloxNick: null,
       progress: 0, // diamantes acumulados no ciclo atual
-      tier: 0, // maior tier ja concedido no ciclo: 0, 1 (VIP) ou 2 (Raio)
+      tier: 0, // maior tier ja concedido no ciclo: 0, 1 (VIP), 2 (Raio) ou 3 (Portal)
       pendingVip: [], // tipos VIP aguardando o !nick
       hasVip: false,
       lastCommonAt: 0,
@@ -194,22 +217,23 @@ function getUser(room, uniqueId) {
 }
 
 /*
- * Cada tier cruzado gera uma entrada (15 VIP, 50 VIP_Raio, 100 VIP_Portal).
- * Um presente grande gera so o tier mais alto alcancado. Ao chegar no Portal,
- * desconta a meta e o ciclo recomeca. Retorna quantas entradas foram para a fila.
+ * Cada tier cruzado gera uma entrada (15 VIP, 50 VIP_Raio, 100 VIP_Portal,
+ * 1000 VIP_Galaxia). Um presente grande gera so o tier mais alto alcancado. Ao
+ * chegar na Galaxia, desconta a meta e o ciclo recomeca com o que sobrou.
+ * Retorna quantas entradas foram para a fila.
  */
 function settleUser(room, user) {
-  const { low, mid, high } = room.goals;
+  const { low, mid, high, galaxy } = room.goals;
   while (user.pendingVip.length < MAX_PENDING_VIP) {
-    if (user.progress >= high) {
-      user.pendingVip.push('VIP_Portal');
-      user.progress -= high;
+    if (user.progress >= galaxy) {
+      user.pendingVip.push('VIP_Galaxia');
+      user.progress -= galaxy;
       user.tier = 0;
       continue;
     }
-    const reached = user.progress >= mid ? 2 : user.progress >= low ? 1 : 0;
+    const reached = user.progress >= high ? 3 : user.progress >= mid ? 2 : user.progress >= low ? 1 : 0;
     if (reached > user.tier) {
-      user.pendingVip.push(reached === 2 ? 'VIP_Raio' : 'VIP');
+      user.pendingVip.push(['VIP', 'VIP_Raio', 'VIP_Portal'][reached - 1]);
       user.tier = reached;
     }
     break;
@@ -484,6 +508,7 @@ function handlePoll(req, res) {
   const low = readGoal(body.goal, DEFAULT_GOAL);
   const mid = Math.max(low, readGoal(body.goalMid, DEFAULT_GOAL_MID));
   const high = Math.max(mid, readGoal(body.goalHigh, DEFAULT_GOAL_HIGH));
+  const galaxy = Math.max(high, readGoal(body.goalGalaxy, DEFAULT_GOAL_GALAXY));
 
   const key = handle.toLowerCase();
 
@@ -511,8 +536,8 @@ function handlePoll(req, res) {
   }
 
   const g = room.goals;
-  const goalsChanged = g.low !== low || g.mid !== mid || g.high !== high;
-  if (goalsChanged) room.goals = { low, mid, high };
+  const goalsChanged = g.low !== low || g.mid !== mid || g.high !== high || g.galaxy !== galaxy;
+  if (goalsChanged) room.goals = { low, mid, high, galaxy };
 
   room.queue = Array.isArray(body.queue)
     ? new Set(body.queue.slice(0, 500).map((n) => String(n).toLowerCase()))
@@ -548,57 +573,66 @@ function handlePoll(req, res) {
   });
 }
 
+// ============ API DO LIVEPIX ============
+let livepixToken = null; // { value, expiresAt }
+let livepixTokenRequest = null; // pedido em andamento, compartilhado entre webhooks
+
+async function requestLivepixToken() {
+  const res = await fetch(LIVEPIX_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: LIVEPIX_CLIENT_ID,
+      client_secret: LIVEPIX_CLIENT_SECRET,
+      scope: LIVEPIX_SCOPE,
+    }).toString(),
+    signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`token recusado (HTTP ${res.status})`);
+  const json = await res.json();
+  if (!json || !json.access_token) throw new Error('resposta de token sem access_token');
+  // Renova 1 minuto antes de expirar.
+  const ttl = Number(json.expires_in) || 3600;
+  livepixToken = { value: json.access_token, expiresAt: Date.now() + Math.max(ttl - 60, 0) * 1000 };
+  return livepixToken.value;
+}
+
+function getLivepixToken() {
+  if (livepixToken && Date.now() < livepixToken.expiresAt) return Promise.resolve(livepixToken.value);
+  if (!livepixTokenRequest) {
+    livepixTokenRequest = requestLivepixToken().finally(() => {
+      livepixTokenRequest = null;
+    });
+  }
+  return livepixTokenRequest;
+}
+
+// Devolve o campo "data" do recurso, ou null se ele nao existir (404).
+async function livepixGet(path, retried) {
+  const token = await getLivepixToken();
+  const res = await fetch(`${LIVEPIX_API_URL}${path}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
+  });
+  if (res.status === 401 && !retried) {
+    // Token revogado antes da hora: descarta e tenta uma vez com outro.
+    if (livepixToken && livepixToken.value === token) livepixToken = null;
+    return livepixGet(path, true);
+  }
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GET ${path} falhou (HTTP ${res.status})`);
+  const json = await res.json();
+  return (json && json.data) || null;
+}
+
+async function fetchLivepixResource(id) {
+  const safeId = encodeURIComponent(id);
+  return (await livepixGet(`/messages/${safeId}`)) || livepixGet(`/payments/${safeId}`);
+}
+
 // ============ WEBHOOK DO LIVEPIX ============
-const MESSAGE_KEYS = /^(message|mensagem|msg|comment|comentario|comentário|text|texto)$/i;
-
-function findMessage(obj, depth) {
-  if (!obj || typeof obj !== 'object' || depth > 4) return null;
-  for (const [key, value] of Object.entries(obj)) {
-    if (typeof value === 'string' && MESSAGE_KEYS.test(key) && value.trim()) return value;
-  }
-  for (const value of Object.values(obj)) {
-    if (value && typeof value === 'object') {
-      const found = findMessage(value, depth + 1);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function findWebhookId(payload) {
-  const candidates = [
-    payload && payload.id,
-    payload && payload.reference,
-    payload && payload.resource && payload.resource.id,
-    payload && payload.resource && payload.resource.reference,
-    payload && payload.data && payload.data.id,
-  ];
-  for (const c of candidates) {
-    if (typeof c === 'string' || typeof c === 'number') return String(c);
-  }
-  return null;
-}
-
-// Valor em reais. O formato da API do LivePix (amount + currency) vem em centavos.
-const VALUE_KEYS = /^(amount|valor|value)$/i;
-
-function findValue(obj, depth) {
-  if (!obj || typeof obj !== 'object' || depth > 4) return null;
-  for (const [key, raw] of Object.entries(obj)) {
-    if (!VALUE_KEYS.test(key) || (typeof raw !== 'number' && typeof raw !== 'string')) continue;
-    let text = String(raw).replace(/[^0-9.,]/g, '');
-    if (text.includes(',')) text = text.replace(/\./g, '').replace(',', '.');
-    let value = Number(text);
-    if (!text || !Number.isFinite(value) || value <= 0) continue;
-    if (/^amount$/i.test(key) && obj.currency && Number.isInteger(raw)) value /= 100;
-    return value;
-  }
-  for (const child of Object.values(obj)) {
-    const found = findValue(child, depth + 1);
-    if (found !== null) return found;
-  }
-  return null;
-}
+const RESOURCE_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
 
 // Extrai o nick do Roblox da mensagem, ignorando valores e textos extras.
 function extractNick(message) {
@@ -623,44 +657,76 @@ function extractNick(message) {
   return null;
 }
 
-function handleWebhook(req, res) {
+// O webhook so traz o ID: a mensagem e o valor vem da API, nunca do corpo recebido.
+// Responder 4xx/5xx faz o LivePix reenviar, entao falhas temporarias devolvem 503.
+async function handleWebhook(req, res) {
   if (!keyOk(req)) return res.status(401).json({ ok: false, error: 'chave invalida' });
 
   const code = String(req.params.roomCode || '').trim().toUpperCase();
   if (!ROOM_RE.test(code)) return res.status(400).json({ ok: false, error: 'roomCode invalido' });
 
   const payload = req.body && typeof req.body === 'object' ? req.body : {};
-
-  const room = getRoom(code, true);
-  if (!room) return res.status(503).json({ ok: false, error: 'limite de salas atingido' });
-
-  const webhookId = findWebhookId(payload);
-  if (webhookId) {
-    if (room.seenWebhook.has(webhookId)) return res.status(200).json({ ok: true, duplicate: true });
-    room.seenWebhook.add(webhookId);
-    if (room.seenWebhook.size > 200) {
-      room.seenWebhook.delete(room.seenWebhook.values().next().value);
-    }
-  }
-
-  const message = findMessage(payload, 0);
-  const nick = message ? extractNick(message) : null;
-  if (!nick) {
-    log(`[sala ${code}] webhook sem nick valido (campos: ${Object.keys(payload).join(',') || 'nenhum'})`);
+  const id = String((payload.resource && payload.resource.id) || '');
+  if (!RESOURCE_ID_RE.test(id)) {
+    log(`[sala ${code}] webhook sem resource.id valido (campos: ${Object.keys(payload).join(',') || 'nenhum'})`);
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  const value = findValue(payload, 0);
-  const type = value >= 20 ? 'VIP_Portal' : value >= 10 ? 'VIP_Raio' : 'VIP';
-  if (value === null) {
-    log(`[sala ${code}] webhook sem valor: entrando como VIP, sem pontos`);
-  } else {
-    const key = nick.toLowerCase();
-    const entry = room.supremo.get(key) || { nick, count: 0 };
-    entry.count += Math.max(10, Math.round(value * 10));
-    room.supremo.set(key, entry);
+  if (!LIVEPIX_CLIENT_ID || !LIVEPIX_CLIENT_SECRET) {
+    log(`[sala ${code}] webhook recusado: defina LIVEPIX_CLIENT_ID e LIVEPIX_CLIENT_SECRET`);
+    return res.status(503).json({ ok: false, error: 'LivePix nao configurado' });
   }
-  pushEvent(room, nick, type);
+
+  let room = getRoom(code, true);
+  if (!room) return res.status(503).json({ ok: false, error: 'limite de salas atingido' });
+  if (room.seenWebhook.has(id)) return res.status(200).json({ ok: true, duplicate: true });
+  if (room.pendingWebhook.has(id)) return res.status(503).json({ ok: false, error: 'em processamento' });
+
+  const pending = room.pendingWebhook;
+  pending.add(id);
+  let data;
+  try {
+    data = await fetchLivepixResource(id);
+  } catch (err) {
+    log(`[sala ${code}] erro na API do LivePix: ${err && err.message ? err.message : err}`);
+    return res.status(503).json({ ok: false, error: 'falha ao consultar o LivePix' });
+  } finally {
+    pending.delete(id);
+  }
+  if (!data) {
+    log(`[sala ${code}] LivePix ainda nao tem o recurso ${id}`);
+    return res.status(503).json({ ok: false, error: 'recurso nao encontrado' });
+  }
+
+  // Pagamento sem mensagem nao marca o ID: o aviso da mensagem ainda pode chegar.
+  const nick = extractNick(data.message);
+  if (!nick) {
+    log(`[sala ${code}] LivePix ${id} sem nick valido na mensagem`);
+    return res.status(200).json({ ok: true, ignored: true });
+  }
+  const value = Number(data.amount) / 100; // a API informa centavos
+  if (!Number.isFinite(value) || value <= 0) {
+    log(`[sala ${code}] LivePix ${id} sem valor valido (nick ${nick})`);
+    return res.status(200).json({ ok: true, ignored: true });
+  }
+
+  // A sala pode ter sido encerrada durante a consulta.
+  room = getRoom(code, true);
+  if (!room) return res.status(503).json({ ok: false, error: 'limite de salas atingido' });
+
+  room.seenWebhook.add(id);
+  if (room.seenWebhook.size > 200) {
+    room.seenWebhook.delete(room.seenWebhook.values().next().value);
+  }
+
+  const key = nick.toLowerCase();
+  const entry = room.supremo.get(key) || { nick, count: 0 };
+  entry.count += Math.max(10, Math.round(value * 10));
+  room.supremo.set(key, entry);
+
+  const tier = PIX_TIERS.find(([min]) => value >= min);
+  if (tier) pushEvent(room, nick, tier[1]);
+  else log(`[sala ${code}] R$ ${value.toFixed(2)} de ${nick}: abaixo de R$ 2,00, so conta no ranking`);
   return res.status(200).json({ ok: true });
 }
 
@@ -725,6 +791,11 @@ process.on('uncaughtException', (err) => {
 const server = app.listen(PORT, '0.0.0.0', () => {
   log(`Servidor Ponte Roblox [${VERSION_TAG}] ouvindo na porta ${PORT}${BRIDGE_KEY ? ' (com chave)' : ' (sem chave)'}`);
   log(SIGN_API_KEY ? 'Chave da Euler Stream carregada' : 'AVISO: SIGN_API_KEY nao definida');
+  log(
+    LIVEPIX_CLIENT_ID && LIVEPIX_CLIENT_SECRET
+      ? 'Credenciais do LivePix carregadas'
+      : 'AVISO: LIVEPIX_CLIENT_ID/LIVEPIX_CLIENT_SECRET nao definidas (webhook desativado)'
+  );
 });
 
 function shutdown() {
