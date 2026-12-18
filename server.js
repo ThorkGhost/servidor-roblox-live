@@ -86,7 +86,7 @@ const MAX_GOAL = 1000000;
 const RETRY_MIN_MS = 10 * 1000;
 const RETRY_MAX_MS = 60 * 1000;
 const CONNECT_TIMEOUT_MS = 20 * 1000; // /connect nunca fica pendurado esperando o TikTok
-const CHECK_TIMEOUT_MS = 8 * 1000; // /check responde rapido: no maximo 8s
+const CHECK_TIMEOUT_MS = 5 * 1000; // /check responde rapido: no maximo 5s
 const CONN_IDLE_MS = 2 * 60 * 1000; // conexao TikTok sem poll do Roblox por 2 min e liberada
 const CONN_SWEEP_MS = 60 * 1000; // frequencia da limpeza de conexoes ociosas
 const OFFLINE_MSG = 'Live offline ou usuário não encontrado';
@@ -168,7 +168,6 @@ function createRoom(code) {
     seq: Date.now(),
     events: [],
     users: new Map(),
-    followers: new Set(), // viewerId (minusculo) de quem segue o streamer: so eles entram na fila com !nick
     seenWebhook: new Set(),
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
@@ -338,35 +337,8 @@ function senderId(data) {
   return user.displayId || user.uniqueId || (data && data.uniqueId) || user.id;
 }
 
-// ID unico do espectador (compativel com v1 e v2.x do tiktok-live-connector).
-function getViewerId(data) {
-  return String(data?.user?.uniqueId || data?.uniqueId || data?.user?.userId || '').toLowerCase();
-}
-
-// O proprio TikTok informa se quem enviou a mensagem ja segue o streamer.
-function dataSaysFollower(data) {
-  const status = Number(data?.user?.followInfo?.followStatus);
-  const role = Number(data?.followRole !== undefined ? data.followRole : data?.user?.followRole);
-  return status === 1 || status === 2 || role === 1 || role === 2 || data?.isFollower === true || data?.user?.isFollower === true;
-}
-
-function markFollower(room, viewerId) {
-  if (!viewerId || room.followers.has(viewerId)) return;
-  if (room.followers.size >= MAX_USERS_PER_ROOM) return;
-  room.followers.add(viewerId);
-  log(`[sala ${room.code}] seguidor registrado: @${viewerId} (${room.followers.size})`);
-}
-
-function onFollow(room, data) {
-  markFollower(room, getViewerId(data));
-}
-
 function onChat(room, data) {
-  const viewerId = getViewerId(data);
   const msg = String(data?.comment || data?.text || '').trim();
-  // Seguidor pelo dado da mensagem, ou por ja ter enviado presente na sala.
-  const known = room.users.get(String(senderId(data) || '').toLowerCase());
-  if (dataSaysFollower(data) || (known && known.gifts > 0)) markFollower(room, viewerId);
 
   // NFKC converte o "！" de alguns teclados em "!"; remove tambem caracteres invisiveis.
   const text = String(msg || (data && data.content) || '')
@@ -391,12 +363,6 @@ function onChat(room, data) {
     return;
   }
 
-  const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
-  if (!isStreamer && !(viewerId && room.followers.has(viewerId))) {
-    console.log(`[IGNORED_NOT_FOLLOWER] @${viewerId || senderId(data)} tentou !nick ${nick}`);
-    return;
-  }
-
   const user = getUser(room, senderId(data));
   if (!user) {
     console.log(`[!nick ignorado] usuario nao identificado (nick ${nick})`);
@@ -417,6 +383,7 @@ function onChat(room, data) {
   }
 
   // Nova entrada: VIPs e o dono da live nao tem cooldown.
+  const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
   if (!isStreamer && !user.hasVip && now - user.lastCommonAt < NICK_COOLDOWN_MS) {
     console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
     return;
@@ -435,7 +402,6 @@ function onChat(room, data) {
 
 function onGift(room, data) {
   if (!data) return;
-  if (dataSaysFollower(data)) markFollower(room, getViewerId(data));
   // v2.x traz os detalhes em giftDetails; versoes antigas em gift / extendedGiftInfo.
   const details = data.giftDetails || data.gift || data.extendedGiftInfo || {};
   const giftType = Number(data.giftType !== undefined ? data.giftType : details.giftType !== undefined ? details.giftType : details.type);
@@ -458,7 +424,6 @@ function onGift(room, data) {
   );
   user.gifts += coins;
   user.progress += coins;
-  markFollower(room, getViewerId(data)); // quem manda presente conta como seguidor
   settleUser(room, user);
 }
 
@@ -503,9 +468,6 @@ async function connectRoom(room) {
   });
   conn.on('like', (data) => {
     if (current()) onLike(room, data);
-  });
-  conn.on('follow', (data) => {
-    if (current()) onFollow(room, data);
   });
   conn.on('streamEnd', () => {
     if (!current()) return;
@@ -566,7 +528,6 @@ function switchTiktok(room, handle) {
   room.conn = null;
   room.connecting = false;
   room.users = new Map();
-  room.followers = new Set();
   room.supremo = new Map();
   room.votes = new Map();
   room.queue = null;
@@ -864,7 +825,16 @@ async function handleConnect(req, res) {
 
     const result = await connectRoom(room);
     if (!result.ok) return res.status(200).json({ ok: false, error: OFFLINE_MSG });
-    return res.status(200).json({ ok: true, tiktokUser: cleanUser, tiktokConnected: true });
+    const state = room.conn && room.conn.state;
+    return res.status(200).json({
+      ok: true,
+      connected: true,
+      username: cleanUser,
+      nickname: state?.roomInfo?.owner?.nickname || cleanUser,
+      isLive: true,
+      tiktokUser: cleanUser,
+      tiktokConnected: true,
+    });
   } catch (err) {
     log('erro em /connect:', err && err.message ? err.message : err);
     return res.status(200).json({ ok: false, error: OFFLINE_MSG });
@@ -894,9 +864,41 @@ function handleDisconnect(req, res) {
 
 // ============ CHECAGEM RAPIDA DE PERFIL ============
 // GET /check?user=nome -> confere se o perfil existe e se esta ao vivo (sem criar sala).
+// Le so o HTML publico do perfil (nao usa o conector do TikTok).
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function parseProfileHtml(html) {
+  let nickname = '';
+  let roomId = '';
+  let found = false;
+  const m = /<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+  if (m) {
+    try {
+      const scope = JSON.parse(m[1])?.['__DEFAULT_SCOPE__'] || {};
+      const user = scope['webapp.user-detail']?.userInfo?.user;
+      if (user) {
+        found = true;
+        nickname = String(user.nickname || '');
+        roomId = String(user.roomId || '');
+      }
+    } catch (err) {
+      // HTML fora do formato esperado: cai nos padroes abaixo
+    }
+  }
+  if (!found) {
+    const n = /"nickname":"([^"]*)"/.exec(html);
+    const r = /"roomId":"(\d+)"/.exec(html);
+    if (n || r) {
+      found = true;
+      nickname = n ? n[1] : '';
+      roomId = r ? r[1] : '';
+    }
+  }
+  return { found, nickname, isLive: /^\d+$/.test(roomId) && Number(roomId) > 0 };
+}
+
 async function handleCheck(req, res) {
-  let tempConn = null;
-  let timer = null;
   try {
     if (!keyOk(req)) return fail(res, 'chave invalida');
 
@@ -904,36 +906,19 @@ async function handleCheck(req, res) {
     const cleanUser = cleanTiktokUser(raw);
     if (!TIKTOK_RE.test(cleanUser)) return fail(res, NOT_FOUND_MSG);
 
-    if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
-
-    tempConn = new TikTokLiveConnection(cleanUser);
-    tempConn.on('error', () => {}); // evita excecao de 'error' sem ouvinte
-
-    // Um unico limite de 8s para a checagem toda.
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('tempo esgotado')), CHECK_TIMEOUT_MS);
+    const page = await fetch(`https://www.tiktok.com/@${encodeURIComponent(cleanUser)}`, {
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', Accept: 'text/html' },
+      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
     });
+    if (!page.ok) return fail(res, NOT_FOUND_MSG);
 
-    const info = await Promise.race([tempConn.getRoomInfo(), timeout]);
-    if (!info || typeof info !== 'object') return fail(res, NOT_FOUND_MSG);
+    const { found, nickname, isLive } = parseProfileHtml(await page.text());
+    if (!found) return fail(res, NOT_FOUND_MSG);
 
-    const nickname = (info.owner && info.owner.nickname) || cleanUser;
-    let isLive = info.status === 2;
-    if (!isLive) {
-      try {
-        isLive = await Promise.race([tempConn.fetchIsLive(), timeout]);
-      } catch (err) {
-        isLive = false; // perfil existe; so nao deu para confirmar a live
-      }
-    }
-
-    return res.status(200).json({ ok: true, username: cleanUser, nickname, isLive: Boolean(isLive) });
+    return res.status(200).json({ ok: true, username: cleanUser, nickname: nickname || cleanUser, isLive: Boolean(isLive) });
   } catch (err) {
     log('erro em /check:', err && err.message ? err.message : err);
     return fail(res, NOT_FOUND_MSG);
-  } finally {
-    clearTimeout(timer);
-    safeDisconnect(tempConn);
   }
 }
 
