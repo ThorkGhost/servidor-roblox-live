@@ -14,8 +14,7 @@
  *   Devolve: { "ok": true, "cursor": "novo_cursor",
  *              "events": [ { "id": "evt_1", "nick": "N", "type": "Comum|VIP|VIP_Raio|VIP_Portal|VIP_Galaxia" },
  *                          { "id": "evt_2", "nick": "Novo", "oldNick": "Antigo", "type": "UpdateNick" } ],
- *              "topLike": { "nick": "N", "count": 10, "user": "N", "tiktokUser": "@", "points": 10 },
- *              "topGift": null, "topSupremo": null,   // objetos; listas em topLikes, topGifts, topPresentes, topSupremoList
+ *              "topLike": { "nick": "N", "count": 10 }, "topGift": null, "topSupremo": null,
  *              "votes": { "approve": 0, "reject": 0 } }
  *
  * Conexao direta por @usuario (ponte-v8):
@@ -96,8 +95,8 @@ const NOT_FOUND_MSG = 'Perfil não encontrado';
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
-// So vale comando no inicio da mensagem: "!nick Nome", "/nick Nome", "nick Nome" ou "nick:Nome".
-const NICK_CMD_RE = /^(?:[!/]nick|nick)(?:\s*:\s*|\s+)@?(\S+)/i;
+// Comando explicito no INICIO da mensagem: "!nick Nome", "/nick Nome", "nick Nome" ou "nick:Nome".
+const NICK_CMD_RE = /^[!/]?nick(?:\s*:|\s)\s*(.*)$/is;
 const VERSION_TAG = 'ponte-v8';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
@@ -159,6 +158,7 @@ function createRoom(code) {
     votingActive: false,
     votes: new Map(), // usuario do TikTok -> 'approve' | 'reject'
     supremo: new Map(), // nick em minusculas -> { nick, count }
+    userNicks: new Map(), // @ do TikTok (minusculo) -> nick do Roblox
     lastPoll: Date.now(),
     conn: null,
     connecting: false,
@@ -169,7 +169,6 @@ function createRoom(code) {
     seq: Date.now(),
     events: [],
     users: new Map(),
-    userNicks: new Map(), // viewerId (@ do TikTok, minusculo) -> nick do Roblox
     seenWebhook: new Set(),
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
@@ -233,6 +232,7 @@ function getUser(room, uniqueId) {
   if (!user) {
     if (room.users.size >= MAX_USERS_PER_ROOM) return null;
     user = {
+      viewerId: String(uniqueId),
       robloxNick: null,
       progress: 0, // diamantes acumulados no ciclo atual
       tier: 0, // maior tier ja concedido no ciclo: 0, 1 (VIP), 2 (Raio) ou 3 (Portal)
@@ -316,42 +316,38 @@ function topByNick(room, field) {
   return topOf(totals);
 }
 
-// Ranking completo (maior para o menor). Cada item leva o nick do Roblox vinculado (se
-// ele ja informou) e o @ do TikTok, para o Roblox carregar a skin real do jogador.
-// Contas do TikTok ligadas ao mesmo nick somam juntas; quem nao informou nick entra pelo @.
-const RANKING_SIZE = 10;
-function buildRanking(room, pointsOf, extra) {
-  const totals = new Map();
-  const add = (key, user, tiktokUser, points) => {
-    if (!(points > 0)) return;
-    const entry = totals.get(key) || { user, tiktokUser, points: 0, best: 0 };
-    entry.points += points;
-    if (tiktokUser && points > entry.best) {
-      entry.best = points;
-      entry.tiktokUser = tiktokUser;
+// Ranking completo, do maior para o menor. Cada item: { user, tiktokUser, points }
+// (user = nick do Roblox, se informado; senao o @ do TikTok). "nick"/"count" sao aliases.
+function buildRanking(room, field, withPix) {
+  const map = new Map();
+  const add = (key, user, tiktokUser, points, best) => {
+    let e = map.get(key);
+    if (!e) {
+      e = { user, tiktokUser, points: 0, best: 0 };
+      map.set(key, e);
     }
-    totals.set(key, entry);
+    e.points += points;
+    if (best > e.best) {
+      e.best = best;
+      e.tiktokUser = tiktokUser;
+    }
   };
-  for (const [viewerId, u] of room.users) {
-    const roblox = room.userNicks.get(viewerId) || u.robloxNick || null;
-    add(roblox ? `n:${roblox.toLowerCase()}` : `t:${viewerId}`, roblox || viewerId, viewerId, pointsOf(u));
+  for (const u of room.users.values()) {
+    const points = u[field] || 0;
+    if (points <= 0) continue;
+    const viewerId = u.viewerId || '';
+    const nick = u.robloxNick || room.userNicks.get(viewerId.toLowerCase()) || null;
+    add((nick || viewerId).toLowerCase(), nick || viewerId, viewerId, points, points);
   }
-  if (extra) extra(add);
-  return Array.from(totals.values())
-    .sort((x, y) => y.points - x.points)
-    .slice(0, RANKING_SIZE)
-    .map((e) => ({ nick: e.user, count: e.points, user: e.user, tiktokUser: e.tiktokUser || null, points: e.points }));
-}
-
-// Destaque Supremo: presentes do TikTok (diamantes) + pontos do LivePix, por jogador.
-function supremoRanking(room) {
-  return buildRanking(
-    room,
-    (u) => u.gifts,
-    (add) => {
-      for (const [key, entry] of room.supremo) add(`n:${key}`, entry.nick, null, entry.count);
+  if (withPix) {
+    for (const [key, p] of room.supremo) {
+      if (p.count > 0) add(key, p.nick, p.nick, p.count, 0);
     }
-  );
+  }
+  return Array.from(map.values())
+    .sort((a, b) => b.points - a.points)
+    .slice(0, 10)
+    .map((e) => ({ user: e.user, tiktokUser: e.tiktokUser, points: e.points, nick: e.user, count: e.points }));
 }
 
 // ============ VOTACAO ============
@@ -368,6 +364,17 @@ function tallyVotes(room) {
   const tally = { approve: 0, reject: 0 };
   for (const vote of room.votes.values()) tally[vote] += 1;
   return tally;
+}
+
+// Extrai a primeira palavra valida (3 a 20 letras, numeros ou _) depois do comando.
+function parseNickCommand(text) {
+  const m = NICK_CMD_RE.exec(String(text || '').trim());
+  if (!m) return { isCmd: false, nick: null };
+  for (const raw of m[1].split(/\s+/)) {
+    const token = raw.replace(/^[^A-Za-z0-9_]+|[^A-Za-z0-9_]+$/g, '');
+    if (ROBLOX_NICK_RE.test(token)) return { isCmd: true, nick: token };
+  }
+  return { isCmd: true, nick: null };
 }
 
 // ============ TIKTOK ============
@@ -392,18 +399,17 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
-  const match = NICK_CMD_RE.exec(text.trim());
-  if (!match) {
-    if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
-    return;
-  }
-  const nick = match[1].replace(/[.,;:!?]+$/, ''); // primeira palavra depois do comando
-  if (!ROBLOX_NICK_RE.test(nick)) {
-    console.log(`[!nick ignorado] nick invalido: ${JSON.stringify(nick)}`);
+  // So vale o comando explicito: !nick Nome, /nick Nome, nick Nome ou nick:Nome.
+  const cmd = parseNickCommand(text);
+  if (!cmd.isCmd) return;
+  const nick = cmd.nick;
+  if (!nick) {
+    console.log(`[!nick ignorado] nick invalido: ${JSON.stringify(text)}`);
     return;
   }
 
-  const user = getUser(room, senderId(data));
+  const viewerId = String(senderId(data) || '');
+  const user = getUser(room, viewerId);
   if (!user) {
     console.log(`[!nick ignorado] usuario nao identificado (nick ${nick})`);
     return;
@@ -411,29 +417,37 @@ function onChat(room, data) {
 
   const now = Date.now();
   const oldNick = user.robloxNick;
-  const viewerId = String(senderId(data)).toLowerCase();
 
-  // Troca na mesma vaga: sem cooldown.
-  if (oldNick && isWaiting(room, user)) {
-    if (oldNick === nick) return;
-    console.log(`[!nick] @${senderId(data)} trocou ${oldNick} -> ${nick}`);
+  // Nick diferente de quem ja esta na fila ou ja mandou presente: troca na hora, sem cooldown.
+  if (oldNick && oldNick.toLowerCase() !== nick.toLowerCase() && (isWaiting(room, user) || user.gifts > 0)) {
+    console.log(`[!nick] @${viewerId} trocou ${oldNick} -> ${nick}`);
     user.robloxNick = nick;
-    room.userNicks.set(viewerId, nick);
+    room.userNicks.set(viewerId.toLowerCase(), nick);
     if (room.queue && room.queue.delete(oldNick.toLowerCase())) room.queue.add(nick.toLowerCase());
-    pushEvent(room, nick, 'UpdateNick', { oldNick });
+    // Rankings: likes e presentes seguem user.robloxNick; o LivePix (por nick) migra junto.
+    const oldKey = oldNick.toLowerCase();
+    const moved = room.supremo.get(oldKey);
+    if (moved) {
+      room.supremo.delete(oldKey);
+      const target = room.supremo.get(nick.toLowerCase()) || { nick, count: 0 };
+      target.count += moved.count;
+      room.supremo.set(nick.toLowerCase(), target);
+    }
+    pushEvent(room, nick, 'UpdateNick', { oldNick, newNick: nick, viewerId });
     return;
   }
+  if (oldNick && oldNick.toLowerCase() === nick.toLowerCase() && isWaiting(room, user)) return; // mesmo nick
 
   // Nova entrada: VIPs e o dono da live nao tem cooldown.
-  const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
+  const isStreamer = viewerId.toLowerCase() === String(room.tiktok).toLowerCase();
   if (!isStreamer && !user.hasVip && now - user.lastCommonAt < NICK_COOLDOWN_MS) {
-    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
+    console.log(`[!nick ignorado] @${viewerId} em cooldown de 2 min (nick ${nick})`);
     return;
   }
 
-  console.log(`[!nick] @${senderId(data)} -> ${nick}`);
+  console.log(`[!nick] @${viewerId} -> ${nick}`);
   user.robloxNick = nick;
-  room.userNicks.set(viewerId, nick);
+  room.userNicks.set(viewerId.toLowerCase(), nick);
 
   // Se havia credito VIP pendente, ele dispara agora e substitui a entrada comum.
   if (settleUser(room, user) === 0) {
@@ -571,8 +585,8 @@ function switchTiktok(room, handle) {
   room.conn = null;
   room.connecting = false;
   room.users = new Map();
-  room.userNicks = new Map();
   room.supremo = new Map();
+  room.userNicks = new Map();
   room.votes = new Map();
   room.queue = null;
   room.nextRetryAt = 0;
@@ -661,22 +675,29 @@ function handlePoll(req, res) {
     }
   }
   const batch = room.events.slice(0, MAX_EVENTS_PER_RESPONSE);
-  const likesTop = buildRanking(room, (u) => u.likes);
-  const giftsTop = buildRanking(room, (u) => u.gifts);
-  const supremoTop = supremoRanking(room);
   const newCursor = batch.length > 0 ? batch[batch.length - 1].seq : cursor;
+
+  const topLikes = buildRanking(room, 'likes', false);
+  const topGifts = buildRanking(room, 'gifts', true); // presentes + LivePix
+  const pick = (list) => (list.length ? { nick: list[0].user, count: list[0].points, tiktokUser: list[0].tiktokUser } : null);
 
   return res.status(200).json({
     ok: true,
     cursor: String(newCursor),
-    events: batch.map((ev) => ({ id: ev.id, nick: ev.nick, oldNick: ev.oldNick, type: ev.type })),
-    topLike: likesTop[0] || null,
-    topGift: giftsTop[0] || null,
-    topSupremo: supremoTop[0] || null, // objeto unico (o LiveBridge le topSupremo.nick/.count)
-    topLikes: likesTop,
-    topGifts: supremoTop, // lista completa (TikTok + LivePix), do maior para o menor
-    topPresentes: supremoTop,
-    topSupremoList: supremoTop,
+    events: batch.map((ev) => ({
+      id: ev.id,
+      nick: ev.nick,
+      oldNick: ev.oldNick,
+      newNick: ev.newNick,
+      viewerId: ev.viewerId,
+      type: ev.type,
+    })),
+    topLike: pick(topLikes),
+    topLikes,
+    topGift: pick(topGifts),
+    topGifts,
+    topSupremo: topGifts,
+    topPresentes: topGifts,
     votes: tallyVotes(room),
     tiktokConnected: Boolean(room.conn),
     tiktokUser: room.tiktok || null,
