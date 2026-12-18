@@ -97,6 +97,13 @@ const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
 const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
+// Nick direto (sem !nick): a mensagem inteira e so o nick, com 4 a 20 letras, numeros ou _.
+const DIRECT_NICK_RE = /^[a-zA-Z0-9_]{4,20}$/;
+const COMMON_WORDS = new Set([
+  'oi', 'ola', 'sim', 'nao', 'legal', 'lindo', 'linda', 'mano', 'cara', 'salve', 'obrigado', 'obrigada',
+  'show', 'massa', 'amei', 'kkkk', 'kkkkk', 'kkkkkk', 'top', 'bom', 'boa', 'aqui', 'agora', 'pfvr', 'porfavor',
+  'nick', // quem digita so "nick" nao quis esse nome
+]);
 const VERSION_TAG = 'ponte-v8';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
@@ -330,6 +337,17 @@ function tallyVotes(room) {
   return tally;
 }
 
+// A mensagem inteira pode ser um nick do Roblox? (devolve o nick ou null)
+function directNick(room, text) {
+  const word = String(text || '').trim().replace(/^@/, '');
+  if (!DIRECT_NICK_RE.test(word)) return null;
+  const lower = word.toLowerCase();
+  if (COMMON_WORDS.has(lower)) return null;
+  if (/^\d+$/.test(word) || /^(.)\1+$/.test(lower) || /^k+$/.test(lower)) return null; // so numeros ou letras repetidas
+  if (room.votingActive && (APPROVE_WORDS.has(lower) || REJECT_WORDS.has(lower))) return null; // palavra de voto
+  return word;
+}
+
 // ============ TIKTOK ============
 // O @ de quem enviou (na versao 2.x vem em data.user.displayId).
 function senderId(data) {
@@ -352,12 +370,20 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
+  // "!nick Nome" / "/nick Nome" (opcional) ou o nick direto, sem prefixo.
+  let nick;
+  let direct = false;
   const match = NICK_CMD_RE.exec(text);
-  if (!match) {
-    if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
-    return;
+  if (match) {
+    nick = match[1];
+  } else {
+    nick = directNick(room, text);
+    direct = nick !== null;
+    if (!direct) {
+      if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
+      return;
+    }
   }
-  const nick = match[1];
   if (!ROBLOX_NICK_RE.test(nick)) {
     console.log(`[!nick ignorado] nick invalido: ${JSON.stringify(nick)}`);
     return;
@@ -374,7 +400,7 @@ function onChat(room, data) {
 
   // Troca na mesma vaga: sem cooldown.
   if (oldNick && isWaiting(room, user)) {
-    if (oldNick === nick) return;
+    if (direct || oldNick === nick) return; // trocar de nick so com !nick: conversa no chat nao troca
     console.log(`[!nick] @${senderId(data)} trocou ${oldNick} -> ${nick}`);
     user.robloxNick = nick;
     if (room.queue && room.queue.delete(oldNick.toLowerCase())) room.queue.add(nick.toLowerCase());
@@ -385,11 +411,11 @@ function onChat(room, data) {
   // Nova entrada: VIPs e o dono da live nao tem cooldown.
   const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
   if (!isStreamer && !user.hasVip && now - user.lastCommonAt < NICK_COOLDOWN_MS) {
-    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
+    if (!direct) console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
     return;
   }
 
-  console.log(`[!nick] @${senderId(data)} -> ${nick}`);
+  console.log(`[${direct ? 'nick direto' : '!nick'}] @${senderId(data)} -> ${nick}`);
   user.robloxNick = nick;
 
   // Se havia credito VIP pendente, ele dispara agora e substitui a entrada comum.
