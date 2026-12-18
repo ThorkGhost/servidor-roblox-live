@@ -27,6 +27,11 @@
  *   ficar false, o Roblox chama /connect de novo. O campo "tiktok" do /poll passa
  *   a ser opcional (e ignorado nessas salas).
  *
+ * Checagem rapida de perfil:
+ *   GET /check?user=nome   (protegida pela mesma BRIDGE_KEY: ?key=...&user=nome)
+ *                     -> { ok: true, username, nickname, isLive }
+ *                     -> { ok: false, error: "Perfil não encontrado" }
+ *
  * Variaveis de ambiente (todas opcionais):
  *   PORT        porta (o Render define sozinho)
  *   BRIDGE_KEY  se definida, toda chamada precisa de ?key=SUA_CHAVE na URL
@@ -81,9 +86,11 @@ const MAX_GOAL = 1000000;
 const RETRY_MIN_MS = 10 * 1000;
 const RETRY_MAX_MS = 60 * 1000;
 const CONNECT_TIMEOUT_MS = 20 * 1000; // /connect nunca fica pendurado esperando o TikTok
+const CHECK_TIMEOUT_MS = 8 * 1000; // /check responde rapido: no maximo 8s
 const CONN_IDLE_MS = 2 * 60 * 1000; // conexao TikTok sem poll do Roblox por 2 min e liberada
 const CONN_SWEEP_MS = 60 * 1000; // frequencia da limpeza de conexoes ociosas
 const OFFLINE_MSG = 'Live offline ou usuário não encontrado';
+const NOT_FOUND_MSG = 'Perfil não encontrado';
 
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
@@ -334,7 +341,7 @@ function onChat(room, data) {
   // NFKC converte o "！" de alguns teclados em "!"; remove tambem caracteres invisiveis.
   const text = String((data && (data.content || data.comment)) || '')
     .normalize('NFKC')
-    .replace(/[​-‏⁠﻿]/g, '');
+    .replace(/[\u200B-\u200F\u2060\uFEFF]/g, '');
 
   countVote(room, senderId(data), text);
 
@@ -844,6 +851,51 @@ function handleDisconnect(req, res) {
   }
 }
 
+// ============ CHECAGEM RAPIDA DE PERFIL ============
+// GET /check?user=nome -> confere se o perfil existe e se esta ao vivo (sem criar sala).
+async function handleCheck(req, res) {
+  let tempConn = null;
+  let timer = null;
+  try {
+    if (!keyOk(req)) return fail(res, 'chave invalida');
+
+    const raw = req.query && typeof req.query.user === 'string' ? req.query.user : '';
+    const cleanUser = cleanTiktokUser(raw);
+    if (!TIKTOK_RE.test(cleanUser)) return fail(res, NOT_FOUND_MSG);
+
+    if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
+
+    tempConn = new TikTokLiveConnection(cleanUser);
+    tempConn.on('error', () => {}); // evita excecao de 'error' sem ouvinte
+
+    // Um unico limite de 8s para a checagem toda.
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('tempo esgotado')), CHECK_TIMEOUT_MS);
+    });
+
+    const info = await Promise.race([tempConn.getRoomInfo(), timeout]);
+    if (!info || typeof info !== 'object') return fail(res, NOT_FOUND_MSG);
+
+    const nickname = (info.owner && info.owner.nickname) || cleanUser;
+    let isLive = info.status === 2;
+    if (!isLive) {
+      try {
+        isLive = await Promise.race([tempConn.fetchIsLive(), timeout]);
+      } catch (err) {
+        isLive = false; // perfil existe; so nao deu para confirmar a live
+      }
+    }
+
+    return res.status(200).json({ ok: true, username: cleanUser, nickname, isLive: Boolean(isLive) });
+  } catch (err) {
+    log('erro em /check:', err && err.message ? err.message : err);
+    return fail(res, NOT_FOUND_MSG);
+  } finally {
+    clearTimeout(timer);
+    safeDisconnect(tempConn);
+  }
+}
+
 // ============ APP ============
 const app = express();
 app.disable('x-powered-by');
@@ -859,6 +911,7 @@ app.post('/', handlePoll);
 app.post('/poll', handlePoll);
 app.post('/connect', handleConnect);
 app.post('/disconnect', handleDisconnect);
+app.get('/check', handleCheck);
 
 app.get('/webhook/:roomCode', (req, res) => {
   res.status(200).json({ ok: true });
