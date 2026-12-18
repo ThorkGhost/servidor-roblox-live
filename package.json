@@ -12,6 +12,6 @@
   },
   "dependencies": {
     "express": "^4.19.2",
-    "tiktok-live-connector": "2.6.0"
+    "tiktok-live-connector": "^2.4.0"
   }
 }
