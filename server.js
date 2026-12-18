@@ -853,9 +853,54 @@ function handleDisconnect(req, res) {
 
 // ============ CHECAGEM RAPIDA DE PERFIL ============
 // GET /check?user=nome -> confere se o perfil existe e se esta ao vivo (sem criar sala).
+// Le o HTML publico de https://www.tiktok.com/@usuario (funciona mesmo com o usuario offline).
+const CHECK_FETCH_TIMEOUT_MS = 6 * 1000;
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function parseTiktokProfileHtml(html) {
+  let found = false;
+  let nickname = null;
+  let roomId = null;
+
+  // 1) JSON embutido na pagina (__UNIVERSAL_DATA_FOR_REHYDRATION__)
+  const m = html.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+  if (m) {
+    try {
+      const data = JSON.parse(m[1]);
+      const detail = data && data.__DEFAULT_SCOPE__ && data.__DEFAULT_SCOPE__['webapp.user-detail'];
+      const user = detail && detail.userInfo && detail.userInfo.user;
+      if (user && typeof user === 'object') {
+        found = true;
+        nickname = typeof user.nickname === 'string' ? user.nickname : null;
+        roomId = user.roomId != null ? String(user.roomId) : null;
+      }
+    } catch (err) {
+      // cai para o regex abaixo
+    }
+  }
+
+  // 2) fallback por regex
+  if (!found) {
+    const n = html.match(/"nickname":"((?:[^"\\]|\\.)*)"/);
+    if (n) {
+      found = true;
+      try {
+        nickname = JSON.parse('"' + n[1] + '"');
+      } catch (err) {
+        nickname = n[1];
+      }
+      const r = html.match(/"roomId":"?(\d+)"?/);
+      roomId = r ? r[1] : null;
+    }
+  }
+
+  return { found, nickname, roomId };
+}
+
 async function handleCheck(req, res) {
-  let tempConn = null;
-  let timer = null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), CHECK_FETCH_TIMEOUT_MS);
   try {
     if (!keyOk(req)) return fail(res, 'chave invalida');
 
@@ -863,36 +908,28 @@ async function handleCheck(req, res) {
     const cleanUser = cleanTiktokUser(raw);
     if (!TIKTOK_RE.test(cleanUser)) return fail(res, NOT_FOUND_MSG);
 
-    if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
-
-    tempConn = new TikTokLiveConnection(cleanUser);
-    tempConn.on('error', () => {}); // evita excecao de 'error' sem ouvinte
-
-    // Um unico limite de 8s para a checagem toda.
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('tempo esgotado')), CHECK_TIMEOUT_MS);
+    const page = await fetch(`https://www.tiktok.com/@${encodeURIComponent(cleanUser)}`, {
+      signal: ctrl.signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      },
     });
+    if (page.status === 404) return fail(res, NOT_FOUND_MSG);
 
-    const info = await Promise.race([tempConn.getRoomInfo(), timeout]);
-    if (!info || typeof info !== 'object') return fail(res, NOT_FOUND_MSG);
+    const html = await page.text();
+    const { found, nickname, roomId } = parseTiktokProfileHtml(html);
+    if (!found) return fail(res, NOT_FOUND_MSG);
 
-    const nickname = (info.owner && info.owner.nickname) || cleanUser;
-    let isLive = info.status === 2;
-    if (!isLive) {
-      try {
-        isLive = await Promise.race([tempConn.fetchIsLive(), timeout]);
-      } catch (err) {
-        isLive = false; // perfil existe; so nao deu para confirmar a live
-      }
-    }
-
-    return res.status(200).json({ ok: true, username: cleanUser, nickname, isLive: Boolean(isLive) });
+    const isLive = Boolean(roomId) && /^\d+$/.test(roomId) && roomId !== '0';
+    return res.status(200).json({ ok: true, username: cleanUser, nickname: nickname || cleanUser, isLive });
   } catch (err) {
     log('erro em /check:', err && err.message ? err.message : err);
-    return fail(res, NOT_FOUND_MSG);
+    return fail(res, 'Falha ao consultar o TikTok');
   } finally {
     clearTimeout(timer);
-    safeDisconnect(tempConn);
   }
 }
 
