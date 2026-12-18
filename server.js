@@ -14,7 +14,8 @@
  *   Devolve: { "ok": true, "cursor": "novo_cursor",
  *              "events": [ { "id": "evt_1", "nick": "N", "type": "Comum|VIP|VIP_Raio|VIP_Portal|VIP_Galaxia" },
  *                          { "id": "evt_2", "nick": "Novo", "oldNick": "Antigo", "type": "UpdateNick" } ],
- *              "topLike": { "nick": "N", "count": 10 }, "topGift": null, "topSupremo": null,
+ *              "topLike": { "nick": "N", "count": 10, "user": "N", "tiktokUser": "@", "points": 10 },
+ *              "topGift": null, "topSupremo": null,   // objetos; listas em topLikes, topGifts, topPresentes, topSupremoList
  *              "votes": { "approve": 0, "reject": 0 } }
  *
  * Conexao direta por @usuario (ponte-v8):
@@ -95,15 +96,8 @@ const NOT_FOUND_MSG = 'Perfil não encontrado';
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
-// "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
-const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
-// Nick direto (sem !nick): a mensagem inteira e so o nick, com 4 a 20 letras, numeros ou _.
-const DIRECT_NICK_RE = /^[a-zA-Z0-9_]{4,20}$/;
-const COMMON_WORDS = new Set([
-  'oi', 'ola', 'sim', 'nao', 'legal', 'lindo', 'linda', 'mano', 'cara', 'salve', 'obrigado', 'obrigada',
-  'show', 'massa', 'amei', 'kkkk', 'kkkkk', 'kkkkkk', 'top', 'bom', 'boa', 'aqui', 'agora', 'pfvr', 'porfavor',
-  'nick', // quem digita so "nick" nao quis esse nome
-]);
+// So vale comando no inicio da mensagem: "!nick Nome", "/nick Nome", "nick Nome" ou "nick:Nome".
+const NICK_CMD_RE = /^(?:[!/]nick|nick)(?:\s*:\s*|\s+)@?(\S+)/i;
 const VERSION_TAG = 'ponte-v8';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
@@ -175,6 +169,7 @@ function createRoom(code) {
     seq: Date.now(),
     events: [],
     users: new Map(),
+    userNicks: new Map(), // viewerId (@ do TikTok, minusculo) -> nick do Roblox
     seenWebhook: new Set(),
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
@@ -321,6 +316,44 @@ function topByNick(room, field) {
   return topOf(totals);
 }
 
+// Ranking completo (maior para o menor). Cada item leva o nick do Roblox vinculado (se
+// ele ja informou) e o @ do TikTok, para o Roblox carregar a skin real do jogador.
+// Contas do TikTok ligadas ao mesmo nick somam juntas; quem nao informou nick entra pelo @.
+const RANKING_SIZE = 10;
+function buildRanking(room, pointsOf, extra) {
+  const totals = new Map();
+  const add = (key, user, tiktokUser, points) => {
+    if (!(points > 0)) return;
+    const entry = totals.get(key) || { user, tiktokUser, points: 0, best: 0 };
+    entry.points += points;
+    if (tiktokUser && points > entry.best) {
+      entry.best = points;
+      entry.tiktokUser = tiktokUser;
+    }
+    totals.set(key, entry);
+  };
+  for (const [viewerId, u] of room.users) {
+    const roblox = room.userNicks.get(viewerId) || u.robloxNick || null;
+    add(roblox ? `n:${roblox.toLowerCase()}` : `t:${viewerId}`, roblox || viewerId, viewerId, pointsOf(u));
+  }
+  if (extra) extra(add);
+  return Array.from(totals.values())
+    .sort((x, y) => y.points - x.points)
+    .slice(0, RANKING_SIZE)
+    .map((e) => ({ nick: e.user, count: e.points, user: e.user, tiktokUser: e.tiktokUser || null, points: e.points }));
+}
+
+// Destaque Supremo: presentes do TikTok (diamantes) + pontos do LivePix, por jogador.
+function supremoRanking(room) {
+  return buildRanking(
+    room,
+    (u) => u.gifts,
+    (add) => {
+      for (const [key, entry] of room.supremo) add(`n:${key}`, entry.nick, null, entry.count);
+    }
+  );
+}
+
 // ============ VOTACAO ============
 // So conta se o comentario inteiro for a palavra ("sim!!" vale, "acho que sim" nao).
 function countVote(room, id, text) {
@@ -335,17 +368,6 @@ function tallyVotes(room) {
   const tally = { approve: 0, reject: 0 };
   for (const vote of room.votes.values()) tally[vote] += 1;
   return tally;
-}
-
-// A mensagem inteira pode ser um nick do Roblox? (devolve o nick ou null)
-function directNick(room, text) {
-  const word = String(text || '').trim().replace(/^@/, '');
-  if (!DIRECT_NICK_RE.test(word)) return null;
-  const lower = word.toLowerCase();
-  if (COMMON_WORDS.has(lower)) return null;
-  if (/^\d+$/.test(word) || /^(.)\1+$/.test(lower) || /^k+$/.test(lower)) return null; // so numeros ou letras repetidas
-  if (room.votingActive && (APPROVE_WORDS.has(lower) || REJECT_WORDS.has(lower))) return null; // palavra de voto
-  return word;
 }
 
 // ============ TIKTOK ============
@@ -370,20 +392,12 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
-  // "!nick Nome" / "/nick Nome" (opcional) ou o nick direto, sem prefixo.
-  let nick;
-  let direct = false;
-  const match = NICK_CMD_RE.exec(text);
-  if (match) {
-    nick = match[1];
-  } else {
-    nick = directNick(room, text);
-    direct = nick !== null;
-    if (!direct) {
-      if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
-      return;
-    }
+  const match = NICK_CMD_RE.exec(text.trim());
+  if (!match) {
+    if (/nick/i.test(text)) console.log(`[!nick ignorado] formato nao reconhecido: ${JSON.stringify(text)}`);
+    return;
   }
+  const nick = match[1].replace(/[.,;:!?]+$/, ''); // primeira palavra depois do comando
   if (!ROBLOX_NICK_RE.test(nick)) {
     console.log(`[!nick ignorado] nick invalido: ${JSON.stringify(nick)}`);
     return;
@@ -397,12 +411,14 @@ function onChat(room, data) {
 
   const now = Date.now();
   const oldNick = user.robloxNick;
+  const viewerId = String(senderId(data)).toLowerCase();
 
   // Troca na mesma vaga: sem cooldown.
   if (oldNick && isWaiting(room, user)) {
-    if (direct || oldNick === nick) return; // trocar de nick so com !nick: conversa no chat nao troca
+    if (oldNick === nick) return;
     console.log(`[!nick] @${senderId(data)} trocou ${oldNick} -> ${nick}`);
     user.robloxNick = nick;
+    room.userNicks.set(viewerId, nick);
     if (room.queue && room.queue.delete(oldNick.toLowerCase())) room.queue.add(nick.toLowerCase());
     pushEvent(room, nick, 'UpdateNick', { oldNick });
     return;
@@ -411,12 +427,13 @@ function onChat(room, data) {
   // Nova entrada: VIPs e o dono da live nao tem cooldown.
   const isStreamer = String(senderId(data)).toLowerCase() === String(room.tiktok).toLowerCase();
   if (!isStreamer && !user.hasVip && now - user.lastCommonAt < NICK_COOLDOWN_MS) {
-    if (!direct) console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
+    console.log(`[!nick ignorado] @${senderId(data)} em cooldown de 2 min (nick ${nick})`);
     return;
   }
 
-  console.log(`[${direct ? 'nick direto' : '!nick'}] @${senderId(data)} -> ${nick}`);
+  console.log(`[!nick] @${senderId(data)} -> ${nick}`);
   user.robloxNick = nick;
+  room.userNicks.set(viewerId, nick);
 
   // Se havia credito VIP pendente, ele dispara agora e substitui a entrada comum.
   if (settleUser(room, user) === 0) {
@@ -554,6 +571,7 @@ function switchTiktok(room, handle) {
   room.conn = null;
   room.connecting = false;
   room.users = new Map();
+  room.userNicks = new Map();
   room.supremo = new Map();
   room.votes = new Map();
   room.queue = null;
@@ -643,15 +661,22 @@ function handlePoll(req, res) {
     }
   }
   const batch = room.events.slice(0, MAX_EVENTS_PER_RESPONSE);
+  const likesTop = buildRanking(room, (u) => u.likes);
+  const giftsTop = buildRanking(room, (u) => u.gifts);
+  const supremoTop = supremoRanking(room);
   const newCursor = batch.length > 0 ? batch[batch.length - 1].seq : cursor;
 
   return res.status(200).json({
     ok: true,
     cursor: String(newCursor),
     events: batch.map((ev) => ({ id: ev.id, nick: ev.nick, oldNick: ev.oldNick, type: ev.type })),
-    topLike: topByNick(room, 'likes'),
-    topGift: topByNick(room, 'gifts'),
-    topSupremo: topOf(room.supremo),
+    topLike: likesTop[0] || null,
+    topGift: giftsTop[0] || null,
+    topSupremo: supremoTop[0] || null, // objeto unico (o LiveBridge le topSupremo.nick/.count)
+    topLikes: likesTop,
+    topGifts: supremoTop, // lista completa (TikTok + LivePix), do maior para o menor
+    topPresentes: supremoTop,
+    topSupremoList: supremoTop,
     votes: tallyVotes(room),
     tiktokConnected: Boolean(room.conn),
     tiktokUser: room.tiktok || null,
