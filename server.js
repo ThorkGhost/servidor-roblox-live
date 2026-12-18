@@ -17,6 +17,16 @@
  *              "topLike": { "nick": "N", "count": 10 }, "topGift": null, "topSupremo": null,
  *              "votes": { "approve": 0, "reject": 0 } }
  *
+ * Conexao direta por @usuario (ponte-v8):
+ *   POST /connect     { "roomCode": "2QMQ-Y7BJ", "tiktokUser": "@streamer" }
+ *                     -> { ok: true, tiktokUser, tiktokConnected: true }
+ *                     -> { ok: false, error: "Live offline ou usuário não encontrado" }
+ *   POST /disconnect  { "roomCode": "2QMQ-Y7BJ" }  -> { ok: true, tiktokConnected: false }
+ *   O /poll tambem devolve "tiktokConnected" (true/false) e "tiktokUser".
+ *   Sala ligada por /connect nao reconecta sozinha pelo poll: se tiktokConnected
+ *   ficar false, o Roblox chama /connect de novo. O campo "tiktok" do /poll passa
+ *   a ser opcional (e ignorado nessas salas).
+ *
  * Variaveis de ambiente (todas opcionais):
  *   PORT        porta (o Render define sozinho)
  *   BRIDGE_KEY  se definida, toda chamada precisa de ?key=SUA_CHAVE na URL
@@ -70,13 +80,17 @@ const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', '
 const MAX_GOAL = 1000000;
 const RETRY_MIN_MS = 10 * 1000;
 const RETRY_MAX_MS = 60 * 1000;
+const CONNECT_TIMEOUT_MS = 20 * 1000; // /connect nunca fica pendurado esperando o TikTok
+const CONN_IDLE_MS = 2 * 60 * 1000; // conexao TikTok sem poll do Roblox por 2 min e liberada
+const CONN_SWEEP_MS = 60 * 1000; // frequencia da limpeza de conexoes ociosas
+const OFFLINE_MSG = 'Live offline ou usuário não encontrado';
 
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // "!nick Nick" e "/nick Nick" valem mesmo com texto antes ou depois.
 const NICK_CMD_RE = /(?:^|\s)[!/]nick\s+@?(\S+)/i;
-const VERSION_TAG = 'ponte-v7';
+const VERSION_TAG = 'ponte-v8';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -151,6 +165,7 @@ function createRoom(code) {
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
     closed: false,
+    mode: null, // 'direct' quando ligada por POST /connect (o poll nao reconecta)
   };
 }
 
@@ -173,6 +188,14 @@ function closeRoom(room, reason) {
   room.connecting = false;
   rooms.delete(room.code);
   log(`[sala ${room.code}] encerrada (${reason}). Salas ativas: ${rooms.size}`);
+}
+
+// Libera so a conexao com o TikTok (a sala e o ranking continuam).
+function dropConnection(room) {
+  room.connGen += 1; // invalida qualquer conexao em andamento
+  safeDisconnect(room.conn);
+  room.conn = null;
+  room.connecting = false;
 }
 
 // Um @ so pode ter uma sala: encerra as anteriores quando uma nova assume.
@@ -370,12 +393,15 @@ function onChat(room, data) {
 
 function onGift(room, data) {
   if (!data) return;
-  const gift = data.gift || data.extendedGiftInfo || {};
+  // v2.x traz os detalhes em giftDetails; versoes antigas em gift / extendedGiftInfo.
+  const details = data.giftDetails || data.gift || data.extendedGiftInfo || {};
+  const giftType = Number(data.giftType !== undefined ? data.giftType : details.giftType !== undefined ? details.giftType : details.type);
   // Presente em sequencia (rosas etc.): so conta quando a sequencia termina.
-  if (gift.type === 1 && !data.repeatEnd) return;
+  if (giftType === 1 && !data.repeatEnd) return;
 
-  const diamonds = Number(gift.diamondCount || gift.diamond_count) * (Number(data.repeatCount) || 1);
-  if (!Number.isFinite(diamonds) || diamonds <= 0) {
+  const unit = Number(data.diamondCount || details.diamondCount || details.diamond_count || 0);
+  const coins = unit * (Number(data.repeatCount) || 1);
+  if (!Number.isFinite(coins) || coins <= 0) {
     console.log(`[presente ignorado] sem valor em diamantes (giftId ${data.giftId})`);
     return;
   }
@@ -384,30 +410,33 @@ function onGift(room, data) {
   if (!user) return;
 
   console.log(
-    `[presente] @${senderId(data)}: ${gift.name || data.giftId} = ${diamonds} diamantes` +
+    `[presente] @${senderId(data)}: ${details.giftName || details.name || data.giftName || data.giftId} = ${coins} diamantes` +
       ` | nick: ${user.robloxNick || '(ainda sem !nick)'}`
   );
-  user.gifts += diamonds;
-  user.progress += diamonds;
+  user.gifts += coins;
+  user.progress += coins;
   settleUser(room, user);
 }
 
 function onLike(room, data) {
-  const count = Number(data && (data.count || data.likeCount));
+  const count = Number(data && (data.likeCount || data.count)) || 1;
   if (!Number.isFinite(count) || count <= 0) return;
   const user = getUser(room, senderId(data));
   if (user) user.likes += count;
 }
 
+// Devolve { ok: true } ou { ok: false, error }. Nunca lanca excecao.
 async function connectRoom(room) {
   const handle = room.tiktok;
-  if (!handle) return;
+  if (!handle) return { ok: false, error: 'sem usuario' };
+  if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY; // sempre antes de conectar
   room.connecting = true;
   room.connGen += 1;
   const gen = room.connGen;
 
   const conn = new TikTokLiveConnection(handle, {
     processInitialData: false,
+    enableExtendedGiftInfo: true,
     signApiKey: SIGN_API_KEY || undefined,
   });
 
@@ -431,8 +460,14 @@ async function connectRoom(room) {
   conn.on('like', (data) => {
     if (current()) onLike(room, data);
   });
+  conn.on('streamEnd', () => {
+    if (!current()) return;
+    log(`[sala ${room.code}] live de @${handle} terminou`);
+    dropConnection(room); // marca offline e libera a conexao
+    if (room.mode !== 'direct') room.nextRetryAt = Date.now() + RETRY_MAX_MS;
+  });
   conn.on('error', (err) => {
-    if (current()) log(`[sala ${room.code}] erro TikTok @${handle}:`, err && err.message ? err.message : err);
+    if (current()) log(`[sala ${room.code}] erro TikTok @${handle}:`, err && (err.info || err.message) ? err.info || err.message : 'erro desconhecido');
   });
   conn.on('disconnected', () => {
     if (!current()) return;
@@ -441,29 +476,38 @@ async function connectRoom(room) {
     room.nextRetryAt = Date.now() + 5000;
   });
 
+  let timer = null;
   try {
-    await conn.connect();
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('tempo esgotado ao conectar')), CONNECT_TIMEOUT_MS);
+    });
+    await Promise.race([conn.connect(), timeout]);
     if (!current()) {
       safeDisconnect(conn);
-      return;
+      return { ok: false, error: 'conexao substituida' };
     }
     room.conn = conn;
     room.retryDelay = RETRY_MIN_MS;
     log(`[sala ${room.code}] conectado na live de @${handle}`);
+    return { ok: true };
   } catch (err) {
     safeDisconnect(conn);
+    const message = err && err.message ? err.message : String(err);
     if (current()) {
       room.nextRetryAt = Date.now() + room.retryDelay;
       room.retryDelay = Math.min(room.retryDelay * 2, RETRY_MAX_MS);
-      log(`[sala ${room.code}] nao conectou em @${handle}: ${err && err.message ? err.message : err}`);
+      log(`[sala ${room.code}] nao conectou em @${handle}: ${message}`);
     }
+    return { ok: false, error: message };
   } finally {
+    clearTimeout(timer);
     if (room.connGen === gen) room.connecting = false;
   }
 }
 
 function ensureConnection(room) {
   if (room.closed || room.conn || room.connecting || !room.tiktok) return;
+  if (room.mode === 'direct') return; // sala ligada por /connect: so o Roblox reconecta
   if (Date.now() < room.nextRetryAt) return;
   connectRoom(room);
 }
@@ -498,8 +542,12 @@ function handlePoll(req, res) {
   const code = String(body.roomCode || '').trim().toUpperCase();
   if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
 
-  const handle = String(body.tiktok || '').trim().replace(/^@+/, '');
-  if (!TIKTOK_RE.test(handle)) return fail(res, 'tiktok invalido');
+  let handle = String(body.tiktok || '').trim().replace(/^@+/, '');
+  // Sala ligada por /connect: o @ vem da sala (o campo "tiktok" do poll e opcional).
+  const known = rooms.get(code);
+  if (known && known.tiktok && (known.mode === 'direct' || !handle)) handle = known.tiktok;
+  if (!handle && !replaced.has(code)) return fail(res, 'sala nao conectada: chame /connect');
+  if (handle && !TIKTOK_RE.test(handle)) return fail(res, 'tiktok invalido');
 
   const readGoal = (value, fallback) => {
     const n = Math.floor(Number(value));
@@ -514,7 +562,7 @@ function handlePoll(req, res) {
 
   // Uma sala ja substituida que continua consultando nao pode derrubar a nova.
   const old = replaced.get(code);
-  if (old && old.handle === key) {
+  if (old && (!handle || old.handle === key)) {
     old.lastPoll = Date.now();
     return fail(res, 'sala substituida por outra mais nova');
   }
@@ -570,6 +618,8 @@ function handlePoll(req, res) {
     topGift: topByNick(room, 'gifts'),
     topSupremo: topOf(room.supremo),
     votes: tallyVotes(room),
+    tiktokConnected: Boolean(room.conn),
+    tiktokUser: room.tiktok || null,
   });
 }
 
@@ -730,6 +780,70 @@ async function handleWebhook(req, res) {
   return res.status(200).json({ ok: true });
 }
 
+// ============ CONEXAO DIRETA POR @USUARIO ============
+function cleanTiktokUser(value) {
+  return String(value || '').replace(/\s+/g, '').replace(/^@+/, '');
+}
+
+async function handleConnect(req, res) {
+  try {
+    if (!keyOk(req)) return fail(res, 'chave invalida');
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const code = String(body.roomCode || '').trim().toUpperCase();
+    if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
+
+    const cleanUser = cleanTiktokUser(body.tiktokUser);
+    if (!TIKTOK_RE.test(cleanUser)) return fail(res, 'tiktokUser invalido');
+    const key = cleanUser.toLowerCase();
+
+    if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
+
+    // Outra sala no mesmo @ e encerrada (evita conexao duplicada).
+    replaceRooms(code, key);
+    const room = getRoom(code, true);
+    if (!room) return fail(res, 'limite de salas atingido');
+
+    room.lastPoll = Date.now();
+    room.mode = 'direct';
+    if (room.tiktok && room.tiktok.toLowerCase() !== key) {
+      switchTiktok(room, cleanUser); // outro streamer: derruba a conexao e zera o estado
+    } else {
+      room.tiktok = cleanUser; // mesmo streamer: so troca a conexao, mantem o ranking
+      dropConnection(room);
+    }
+    room.nextRetryAt = 0;
+
+    const result = await connectRoom(room);
+    if (!result.ok) return res.status(200).json({ ok: false, error: OFFLINE_MSG });
+    return res.status(200).json({ ok: true, tiktokUser: cleanUser, tiktokConnected: true });
+  } catch (err) {
+    log('erro em /connect:', err && err.message ? err.message : err);
+    return res.status(200).json({ ok: false, error: OFFLINE_MSG });
+  }
+}
+
+function handleDisconnect(req, res) {
+  try {
+    if (!keyOk(req)) return fail(res, 'chave invalida');
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const code = String(body.roomCode || '').trim().toUpperCase();
+    if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
+
+    const room = rooms.get(code);
+    if (room) {
+      room.mode = 'direct'; // o poll nao reconecta depois de um /disconnect
+      dropConnection(room);
+      log(`[sala ${code}] desconectada por POST /disconnect`);
+    }
+    return res.status(200).json({ ok: true, tiktokConnected: false });
+  } catch (err) {
+    log('erro em /disconnect:', err && err.message ? err.message : err);
+    return fail(res, 'erro ao desconectar');
+  }
+}
+
 // ============ APP ============
 const app = express();
 app.disable('x-powered-by');
@@ -743,6 +857,8 @@ app.get('/', (req, res) => {
 
 app.post('/', handlePoll);
 app.post('/poll', handlePoll);
+app.post('/connect', handleConnect);
+app.post('/disconnect', handleDisconnect);
 
 app.get('/webhook/:roomCode', (req, res) => {
   res.status(200).json({ ok: true });
@@ -752,7 +868,7 @@ app.post('/webhook/:roomCode', handleWebhook);
 // JSON quebrado ou corpo grande demais
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
-  if (req.path === '/' || req.path === '/poll') return fail(res, 'JSON invalido');
+  if (['/', '/poll', '/connect', '/disconnect'].includes(req.path)) return fail(res, 'JSON invalido');
   return res.status(400).json({ ok: false, error: 'requisicao invalida' });
 });
 
@@ -769,6 +885,18 @@ const sweeper = setInterval(() => {
   }
 }, SWEEP_MS);
 sweeper.unref();
+
+// A cada 60s, libera a conexao TikTok de salas sem poll ha mais de 2 min (Render Free 512MB).
+const connSweeper = setInterval(() => {
+  const now = Date.now();
+  for (const room of Array.from(rooms.values())) {
+    if ((room.conn || room.connecting) && now - room.lastPoll > CONN_IDLE_MS) {
+      dropConnection(room);
+      log(`[sala ${room.code}] conexao TikTok liberada (sem polling ha mais de 2 minutos)`);
+    }
+  }
+}, CONN_SWEEP_MS);
+connSweeper.unref();
 
 // A cada minuto, resume o que chegou de cada live conectada.
 const reporter = setInterval(() => {
@@ -802,6 +930,7 @@ function shutdown() {
   log('encerrando...');
   clearInterval(sweeper);
   clearInterval(reporter);
+  clearInterval(connSweeper);
   for (const room of Array.from(rooms.values())) closeRoom(room, 'servidor desligando');
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
