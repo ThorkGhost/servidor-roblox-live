@@ -27,6 +27,14 @@
  *   ficar false, o Roblox chama /connect de novo. O campo "tiktok" do /poll passa
  *   a ser opcional (e ignorado nessas salas).
  *
+ * Trava de vagas (11 no total = 1 do dono + 10 publicas com prioridade VIP):
+ *   /connect (e a criacao de sala pelo /poll) leem { isOwner, isPriorityVip } (booleanos).
+ *   - isOwner === true: sempre entra e nao conta nas 10 vagas publicas.
+ *   - Cheio e isPriorityVip !== true: { ok: false, error: "SERVER_FULL", publicCount, maxPublic }
+ *   - Cheio e isPriorityVip === true: derruba a sala publica nao-VIP mais antiga (ela recebe
+ *     error "KICKED_BY_VIP" se ainda fizer /poll). Se todas forem VIP: { ok: false, error: "ALL_VIP_FULL" }
+ *   Antes de contar, salas sem /poll ha mais de 90 s sao removidas.
+ *
  * Checagem rapida de perfil:
  *   GET /check?user=nome   (protegida pela mesma BRIDGE_KEY: ?key=...&user=nome)
  *                     -> { ok: true, username, nickname, isLive }
@@ -36,7 +44,7 @@
  *   PORT        porta (o Render define sozinho)
  *   BRIDGE_KEY  se definida, toda chamada precisa de ?key=SUA_CHAVE na URL
  *               (use a mesma URL com ?key=... no Roblox e no webhook do LivePix)
- *   MAX_ROOMS   maximo de salas simultaneas (padrao 20)
+ *   MAX_ROOMS   maximo de salas simultaneas (padrao 20; deixe >= 11 por causa da trava de vagas)
  *   SIGN_API_KEY  chave da Euler Stream (evita o erro 403 "Failed to sign request")
  *   LIVEPIX_CLIENT_ID, LIVEPIX_CLIENT_SECRET
  *               credenciais OAuth2 do LivePix (sem elas o webhook responde 503)
@@ -50,6 +58,8 @@ const { TikTokLiveConnection, SignConfig } = require('tiktok-live-connector');
 const PORT = Number(process.env.PORT) || 3000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
 const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 20;
+const MAX_PUBLIC_ROOMS = 10; // vagas publicas; o dono tem +1 sempre reservada (total maximo = 11)
+const STALE_ROOM_MS = 90 * 1000; // sala sem /poll ha mais de 90 s e removida antes de checar vagas
 const SIGN_API_KEY = String(process.env.SIGN_API_KEY || '').trim();
 
 const LIVEPIX_CLIENT_ID = String(process.env.LIVEPIX_CLIENT_ID || '').trim();
@@ -97,7 +107,7 @@ const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // Comando explicito no INICIO da mensagem: "!nick Nome", "/nick Nome", "nick Nome" ou "nick:Nome".
 const NICK_CMD_RE = /^[!/]?nick(?:\s*:|\s)\s*(.*)$/is;
-const VERSION_TAG = 'ponte-v8';
+const VERSION_TAG = 'ponte-v9';
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -133,6 +143,7 @@ function safeDisconnect(conn) {
 /*
  * room = {
  *   code, tiktok, goals, lastPoll, queue, votingActive, votes, supremo,
+ *   isOwner, isPriorityVip, joinedAt,
  *   conn, connecting, connGen, nextRetryAt, retryDelay,
  *   seq, events: [ { seq, id, nick, type, oldNick? } ],
  *   users: Map<uniqueId, { robloxNick, progress, tier, pendingVip, hasVip,
@@ -143,6 +154,8 @@ function safeDisconnect(conn) {
 const rooms = new Map();
 // Salas substituidas por outra no mesmo @: roomCode -> { handle, lastPoll }
 const replaced = new Map();
+// Salas derrubadas por um VIP: roomCode -> { reason, lastPoll } (o /poll delas recebe o motivo)
+const kicked = new Map();
 
 function createRoom(code) {
   return {
@@ -160,6 +173,9 @@ function createRoom(code) {
     supremo: new Map(), // nick em minusculas -> { nick, count }
     userNicks: new Map(), // @ do TikTok (minusculo) -> nick do Roblox
     lastPoll: Date.now(),
+    isOwner: false, // sala do dono: fora das 10 vagas publicas
+    isPriorityVip: false, // VIP pode tomar a vaga de uma sala publica comum
+    joinedAt: Date.now(), // desempata quem e a sala publica mais antiga
     conn: null,
     connecting: false,
     connGen: 0,
@@ -214,6 +230,56 @@ function replaceRooms(code, handle) {
     replaced.set(other.code, { handle, lastPoll: Date.now() });
     closeRoom(other, `substituida pela sala ${code} no mesmo @${handle}`);
   }
+}
+
+// ============ TRAVA DE VAGAS (1 dono + 10 publicas) ============
+// Remove salas sem /poll ha mais de 90 s. A sala que esta consultando agora (exceptCode) nunca e removida aqui.
+function pruneStaleRooms(exceptCode) {
+  const now = Date.now();
+  for (const room of Array.from(rooms.values())) {
+    if (room.code === exceptCode) continue;
+    if (now - room.lastPoll > STALE_ROOM_MS) closeRoom(room, 'sem /poll ha mais de 90 segundos');
+  }
+}
+
+// Decide se a sala `code` pode entrar. Devolve { ok: true } ou { ok: false, body } (body = JSON da resposta).
+// handleKey (minusculo) = @ do TikTok: salas antigas no mesmo @ serao substituidas, entao nao ocupam vaga.
+function admitRoom(code, handleKey, isOwner, isPriorityVip) {
+  pruneStaleRooms(code);
+
+  if (isOwner) { // o dono sempre entra e nao conta nas vagas publicas
+    kicked.delete(code);
+    return { ok: true };
+  }
+
+  const publicRooms = [];
+  for (const other of rooms.values()) {
+    if (other.isOwner || other.code === code) continue;
+    if (handleKey && other.tiktok && other.tiktok.toLowerCase() === handleKey) continue;
+    publicRooms.push(other);
+  }
+  const publicCount = publicRooms.length;
+
+  if (publicCount < MAX_PUBLIC_ROOMS) {
+    kicked.delete(code);
+    return { ok: true };
+  }
+  if (!isPriorityVip) {
+    return { ok: false, body: { ok: false, error: 'SERVER_FULL', publicCount, maxPublic: MAX_PUBLIC_ROOMS } };
+  }
+
+  // VIP com tudo cheio: derruba a sala publica nao-VIP mais antiga.
+  let victim = null;
+  for (const other of publicRooms) {
+    if (other.isPriorityVip) continue;
+    if (!victim || other.joinedAt < victim.joinedAt) victim = other;
+  }
+  if (!victim) return { ok: false, body: { ok: false, error: 'ALL_VIP_FULL' } };
+
+  kicked.set(victim.code, { reason: 'KICKED_BY_VIP', lastPoll: Date.now() });
+  closeRoom(victim, `KICKED_BY_VIP: vaga cedida para ${code}`);
+  kicked.delete(code);
+  return { ok: true };
 }
 
 function pushEvent(room, nick, type, extra) {
@@ -609,6 +675,13 @@ function handlePoll(req, res) {
   const code = String(body.roomCode || '').trim().toUpperCase();
   if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
 
+  // Sala derrubada por um VIP: avisa o motivo (ela so volta chamando /connect de novo).
+  const kickInfo = kicked.get(code);
+  if (kickInfo && !rooms.has(code)) {
+    kickInfo.lastPoll = Date.now();
+    return res.status(200).json({ ok: false, error: kickInfo.reason, reason: kickInfo.reason, kicked: true });
+  }
+
   let handle = String(body.tiktok || '').trim().replace(/^@+/, '');
   // Sala ligada por /connect: o @ vem da sala (o campo "tiktok" do poll e opcional).
   const known = rooms.get(code);
@@ -634,6 +707,12 @@ function handlePoll(req, res) {
     return fail(res, 'sala substituida por outra mais nova');
   }
 
+  // Sala nova criada pelo poll tambem passa pela trava de vagas.
+  if (!rooms.has(code)) {
+    const gate = admitRoom(code, key, body.isOwner === true, body.isPriorityVip === true);
+    if (!gate.ok) return res.status(200).json(gate.body);
+  }
+
   const existing = rooms.get(code);
   if (!existing || !existing.tiktok || existing.tiktok.toLowerCase() !== key) {
     replaceRooms(code, key);
@@ -643,6 +722,8 @@ function handlePoll(req, res) {
   if (!room) return fail(res, 'limite de salas atingido');
 
   room.lastPoll = Date.now();
+  if (typeof body.isOwner === 'boolean') room.isOwner = body.isOwner;
+  if (typeof body.isPriorityVip === 'boolean') room.isPriorityVip = body.isPriorityVip;
 
   if (room.tiktok && room.tiktok.toLowerCase() !== handle.toLowerCase()) {
     switchTiktok(room, handle);
@@ -880,11 +961,19 @@ async function handleConnect(req, res) {
 
     if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
 
+    // Trava de vagas: 1 dono (sempre entra) + 10 publicas com prioridade VIP.
+    const isOwner = body.isOwner === true;
+    const isPriorityVip = body.isPriorityVip === true;
+    const gate = admitRoom(code, key, isOwner, isPriorityVip);
+    if (!gate.ok) return res.status(200).json(gate.body);
+
     // Outra sala no mesmo @ e encerrada (evita conexao duplicada).
     replaceRooms(code, key);
     const room = getRoom(code, true);
     if (!room) return fail(res, 'limite de salas atingido');
 
+    room.isOwner = isOwner;
+    room.isPriorityVip = isPriorityVip;
     room.lastPoll = Date.now();
     room.mode = 'direct';
     if (room.tiktok && room.tiktok.toLowerCase() !== key) {
@@ -1033,6 +1122,9 @@ const sweeper = setInterval(() => {
   }
   for (const [code, old] of replaced) {
     if (now - old.lastPoll > IDLE_MS) replaced.delete(code);
+  }
+  for (const [code, info] of kicked) {
+    if (now - info.lastPoll > IDLE_MS) kicked.delete(code);
   }
 }, SWEEP_MS);
 sweeper.unref();
