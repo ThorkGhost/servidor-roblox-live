@@ -108,6 +108,7 @@ const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 // Comando explicito no INICIO da mensagem: "!nick Nome", "/nick Nome", "nick Nome" ou "nick:Nome".
 const NICK_CMD_RE = /^[!/]?nick(?:\s*:|\s)\s*(.*)$/is;
 const VERSION_TAG = 'ponte-v9';
+const FOLLOW_MIN_GAP_MS = 3 * 1000; // no maximo 1 evento de follow a cada 3 s por sala
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
 // ============ UTILIDADES ============
@@ -188,6 +189,7 @@ function createRoom(code) {
     seenWebhook: new Set(),
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
+    follow: { lastAt: 0, pending: null, timer: null }, // limite de 1 follow a cada 3 s
     closed: false,
     mode: null, // 'direct' quando ligada por POST /connect (o poll nao reconecta)
   };
@@ -204,8 +206,15 @@ function getRoom(code, create) {
   return room || null;
 }
 
+function clearFollow(room) {
+  if (room.follow.timer) clearTimeout(room.follow.timer);
+  room.follow.timer = null;
+  room.follow.pending = null;
+}
+
 function closeRoom(room, reason) {
   room.closed = true;
+  clearFollow(room);
   room.connGen += 1;
   safeDisconnect(room.conn);
   room.conn = null;
@@ -216,6 +225,7 @@ function closeRoom(room, reason) {
 
 // Libera so a conexao com o TikTok (a sala e o ranking continuam).
 function dropConnection(room) {
+  clearFollow(room);
   room.connGen += 1; // invalida qualquer conexao em andamento
   safeDisconnect(room.conn);
   room.conn = null;
@@ -557,6 +567,39 @@ function onLike(room, data) {
   if (user) user.likes += count;
 }
 
+// Evento "social": so segue (follow). Guarda apenas o nome mais recente; sem lista, sem Map.
+function emitFollow(room, name) {
+  room.follow.lastAt = Date.now();
+  pushEvent(room, name, 'follow', { user: name });
+}
+
+function onSocial(room, data) {
+  if (!data) return;
+  const kind = String(data.displayType || '').toLowerCase();
+  const label = String(data.label || '').toLowerCase();
+  if (!kind.includes('follow') && !label.includes('follow')) return;
+
+  const u = data.user || {};
+  const name = String(data.uniqueId || data.nickname || u.uniqueId || u.nickname || 'Alguém').slice(0, 40);
+  const f = room.follow;
+  const wait = f.lastAt + FOLLOW_MIN_GAP_MS - Date.now();
+
+  if (wait <= 0 && !f.timer) {
+    emitFollow(room, name);
+    return;
+  }
+  f.pending = name; // varios juntos: fica so o mais recente
+  if (!f.timer) {
+    f.timer = setTimeout(() => {
+      f.timer = null;
+      const last = f.pending;
+      f.pending = null;
+      if (last && !room.closed) emitFollow(room, last);
+    }, Math.max(wait, 0));
+    if (f.timer.unref) f.timer.unref();
+  }
+}
+
 // Devolve { ok: true } ou { ok: false, error }. Nunca lanca excecao.
 async function connectRoom(room) {
   const handle = room.tiktok;
@@ -591,6 +634,9 @@ async function connectRoom(room) {
   });
   conn.on('like', (data) => {
     if (current()) onLike(room, data);
+  });
+  conn.on('social', (data) => {
+    if (current()) onSocial(room, data);
   });
   conn.on('streamEnd', () => {
     if (!current()) return;
@@ -767,7 +813,8 @@ function handlePoll(req, res) {
     cursor: String(newCursor),
     events: batch.map((ev) => ({
       id: ev.id,
-      nick: ev.nick,
+      nick: ev.type === 'follow' ? undefined : ev.nick, // follow usa so o campo user
+      user: ev.user,
       oldNick: ev.oldNick,
       newNick: ev.newNick,
       viewerId: ev.viewerId,
