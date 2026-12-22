@@ -985,7 +985,7 @@ async function handleWebhook(req, res) {
 
   const tier = PIX_TIERS.find(([min]) => value >= min);
   if (tier) pushEvent(room, nick, tier[1]);
-  else log(`[sala ${code}] R$ ${value.toFixed(2)} de ${nick}: abaixo de R$ 2,00, so conta no ranking`);
+  else log(`[sala ${code}] R$ ${value.toFixed(2)} de ${nick}: abaixo de R$ 1,00, so conta no ranking`);
   return res.status(200).json({ ok: true });
 }
 
