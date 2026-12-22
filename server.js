@@ -88,7 +88,7 @@ const PIX_TIERS = [
   [20, 'VIP_Galaxia'],
   [10, 'VIP_Portal'],
   [5, 'VIP_Raio'],
-  [2, 'VIP'],
+  [1, 'VIP'],
 ];
 const APPROVE_WORDS = new Set(['aprova', 'sim', 's', 'w', '10', 'up', 'ceu', 'céu']);
 const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', 'inferno']);
