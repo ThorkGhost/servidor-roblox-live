@@ -27,13 +27,14 @@
  *   ficar false, o Roblox chama /connect de novo. O campo "tiktok" do /poll passa
  *   a ser opcional (e ignorado nessas salas).
  *
- * Trava de vagas (11 no total = 1 do dono + 10 publicas com prioridade VIP):
+ * Trava de vagas (11 no total = 1 do dono + 5 gratuitas + 5 do Passe Criador):
  *   /connect (e a criacao de sala pelo /poll) leem { isOwner, isPriorityVip } (booleanos).
  *   - isOwner === true: sempre entra e nao conta nas 10 vagas publicas.
- *   - Cheio e isPriorityVip !== true: { ok: false, error: "SERVER_FULL", publicCount, maxPublic }
- *   - Cheio e isPriorityVip === true: derruba a sala publica nao-VIP mais antiga (ela recebe
- *     error "KICKED_BY_VIP" se ainda fizer /poll). Se todas forem VIP: { ok: false, error: "ALL_VIP_FULL" }
+ *   - Gratuito: entra se freeCount < 5; senao { ok: false, error: "FREE_SLOTS_FULL", freeCount, maxFree, vipCount, maxVip }
+ *   - Passe Criador (isPriorityVip): usa vaga VIP, ou uma gratuita livre. Com as 10 ocupadas, derruba a sala
+ *     gratuita mais antiga (ela recebe error "KICKED_BY_VIP" no /poll). Se todas forem VIP: "ALL_VIP_FULL"
  *   Antes de contar, salas sem /poll ha mais de 90 s sao removidas.
+ *   /connect e /poll devolvem { freeCount, maxFree, vipCount, maxVip }.
  *
  * Checagem rapida de perfil:
  *   GET /check?user=nome   (protegida pela mesma BRIDGE_KEY: ?key=...&user=nome)
@@ -58,7 +59,8 @@ const { TikTokLiveConnection, SignConfig } = require('tiktok-live-connector');
 const PORT = Number(process.env.PORT) || 3000;
 const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
 const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 20;
-const MAX_PUBLIC_ROOMS = 10; // vagas publicas; o dono tem +1 sempre reservada (total maximo = 11)
+const MAX_FREE_ROOMS = 5; // vagas gratuitas
+const MAX_VIP_ROOMS = 5; // vagas do Passe Criador; o dono tem +1 sempre reservada (total maximo = 11)
 const STALE_ROOM_MS = 90 * 1000; // sala sem /poll ha mais de 90 s e removida antes de checar vagas
 const SIGN_API_KEY = String(process.env.SIGN_API_KEY || '').trim();
 
@@ -90,8 +92,8 @@ const PIX_TIERS = [
   [5, 'VIP_Raio'],
   [1, 'VIP'],
 ];
-const APPROVE_WORDS = new Set(['aprova', 'sim', 's', 'w', '10', 'up', 'ceu', 'céu']);
-const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', 'inferno']);
+const APPROVE_WORDS = new Set(['aprova', 'sim', 's', 'w', '10', 'up', 'ceu', 'céu', 'top', 'passa', 'linda', 'gostei', 'fica', 'salva']);
+const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', 'inferno', 'ban', 'fora', 'elimina', 'explode', 'sai', 'feia']);
 const MAX_GOAL = 1000000;
 const RETRY_MIN_MS = 10 * 1000;
 const RETRY_MAX_MS = 60 * 1000;
@@ -105,8 +107,10 @@ const NOT_FOUND_MSG = 'Perfil não encontrado';
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
 const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
-// Comando explicito no INICIO da mensagem: "!nick Nome", "/nick Nome", "nick Nome" ou "nick:Nome".
-const NICK_CMD_RE = /^[!/]?nick(?:\s*:|\s)\s*(.*)$/is;
+// Comando explicito no INICIO da mensagem: "!nick Nome", "/nick Nome", ".nick Nome", "nick Nome" ou "nick:Nome".
+const NICK_CMD_RE = /^[!./]?nick(?:\s*:|\s)\s*(.*)$/is;
+// Comando curto: a mensagem inteira e "!Nome", ".Nome" ou "/Nome".
+const SHORT_NICK_CMD_RE = /^[!./]([^\s]+)$/;
 const VERSION_TAG = 'ponte-v9';
 const FOLLOW_MIN_GAP_MS = 3 * 1000; // no maximo 1 evento de follow a cada 3 s por sala
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
@@ -177,6 +181,7 @@ function createRoom(code) {
     isOwner: false, // sala do dono: fora das 10 vagas publicas
     isPriorityVip: false, // VIP pode tomar a vaga de uma sala publica comum
     joinedAt: Date.now(), // desempata quem e a sala publica mais antiga
+    slot: null, // 'free' ou 'vip': vaga publica ocupada
     conn: null,
     connecting: false,
     connGen: 0,
@@ -242,7 +247,7 @@ function replaceRooms(code, handle) {
   }
 }
 
-// ============ TRAVA DE VAGAS (1 dono + 10 publicas) ============
+// ============ TRAVA DE VAGAS (1 dono + 5 gratuitas + 5 Passe Criador) ============
 // Remove salas sem /poll ha mais de 90 s. A sala que esta consultando agora (exceptCode) nunca e removida aqui.
 function pruneStaleRooms(exceptCode) {
   const now = Date.now();
@@ -252,14 +257,26 @@ function pruneStaleRooms(exceptCode) {
   }
 }
 
-// Decide se a sala `code` pode entrar. Devolve { ok: true } ou { ok: false, body } (body = JSON da resposta).
+// Conta as vagas publicas ocupadas. Sala sem vaga definida (criada pelo webhook) conta como gratuita.
+function slotCounts(list = Array.from(rooms.values())) {
+  let freeCount = 0;
+  let vipCount = 0;
+  for (const room of list) {
+    if (room.isOwner) continue;
+    if (room.slot === 'vip') vipCount += 1;
+    else freeCount += 1;
+  }
+  return { freeCount, maxFree: MAX_FREE_ROOMS, vipCount, maxVip: MAX_VIP_ROOMS };
+}
+
+// Decide se a sala `code` pode entrar. Devolve { ok: true, slot } ou { ok: false, body } (body = JSON da resposta).
 // handleKey (minusculo) = @ do TikTok: salas antigas no mesmo @ serao substituidas, entao nao ocupam vaga.
 function admitRoom(code, handleKey, isOwner, isPriorityVip) {
   pruneStaleRooms(code);
 
   if (isOwner) { // o dono sempre entra e nao conta nas vagas publicas
     kicked.delete(code);
-    return { ok: true };
+    return { ok: true, slot: null };
   }
 
   const publicRooms = [];
@@ -268,28 +285,30 @@ function admitRoom(code, handleKey, isOwner, isPriorityVip) {
     if (handleKey && other.tiktok && other.tiktok.toLowerCase() === handleKey) continue;
     publicRooms.push(other);
   }
-  const publicCount = publicRooms.length;
-
-  if (publicCount < MAX_PUBLIC_ROOMS) {
+  const counts = slotCounts(publicRooms);
+  const admit = (slot) => {
     kicked.delete(code);
-    return { ok: true };
-  }
+    return { ok: true, slot };
+  };
+
+  if (isPriorityVip && counts.vipCount < MAX_VIP_ROOMS) return admit('vip');
+  if (counts.freeCount < MAX_FREE_ROOMS) return admit('free');
   if (!isPriorityVip) {
-    return { ok: false, body: { ok: false, error: 'SERVER_FULL', publicCount, maxPublic: MAX_PUBLIC_ROOMS } };
+    return { ok: false, body: { ok: false, error: 'FREE_SLOTS_FULL', ...counts } };
   }
 
-  // VIP com tudo cheio: derruba a sala publica nao-VIP mais antiga.
+  // Passe Criador com as 10 vagas ocupadas: derruba a sala gratuita mais antiga.
   let victim = null;
   for (const other of publicRooms) {
     if (other.isPriorityVip) continue;
     if (!victim || other.joinedAt < victim.joinedAt) victim = other;
   }
-  if (!victim) return { ok: false, body: { ok: false, error: 'ALL_VIP_FULL' } };
+  if (!victim) return { ok: false, body: { ok: false, error: 'ALL_VIP_FULL', ...counts } };
 
+  const slot = victim.slot === 'vip' ? 'vip' : 'free';
   kicked.set(victim.code, { reason: 'KICKED_BY_VIP', lastPoll: Date.now() });
   closeRoom(victim, `KICKED_BY_VIP: vaga cedida para ${code}`);
-  kicked.delete(code);
-  return { ok: true };
+  return admit(slot);
 }
 
 function pushEvent(room, nick, type, extra) {
@@ -444,8 +463,14 @@ function tallyVotes(room) {
 
 // Extrai a primeira palavra valida (3 a 20 letras, numeros ou _) depois do comando.
 function parseNickCommand(text) {
-  const m = NICK_CMD_RE.exec(String(text || '').trim());
-  if (!m) return { isCmd: false, nick: null };
+  const msg = String(text || '').trim();
+  const m = NICK_CMD_RE.exec(msg);
+  if (!m) {
+    const token = SHORT_NICK_CMD_RE.exec(msg)?.[1];
+    // "!nick" sozinho nao vira o nick "nick".
+    if (token && ROBLOX_NICK_RE.test(token) && token.toLowerCase() !== 'nick') return { isCmd: true, nick: token };
+    return { isCmd: false, nick: null };
+  }
   for (const raw of m[1].split(/\s+/)) {
     const token = raw.replace(/^[^A-Za-z0-9_]+|[^A-Za-z0-9_]+$/g, '');
     if (ROBLOX_NICK_RE.test(token)) return { isCmd: true, nick: token };
@@ -475,7 +500,7 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
-  // So vale o comando explicito: !nick Nome, /nick Nome, nick Nome ou nick:Nome.
+  // So vale o comando explicito: !Nome, .Nome, /Nome, !nick Nome, nick Nome ou nick:Nome.
   const cmd = parseNickCommand(text);
   if (!cmd.isCmd) return;
   const nick = cmd.nick;
@@ -577,10 +602,11 @@ function onSocial(room, data) {
   if (!data) return;
   const kind = String(data.displayType || '').toLowerCase();
   const label = String(data.label || '').toLowerCase();
-  if (!kind.includes('follow') && !label.includes('follow')) return;
+  const isFollowText = [kind, label].some((t) => t.includes('follow') || t.includes('segu'));
+  if (!isFollowText && Number(data.action) !== 1) return;
 
   const u = data.user || {};
-  const name = String(data.uniqueId || data.nickname || u.uniqueId || u.nickname || 'Alguém').slice(0, 40);
+  const name = String(u.nickname || u.uniqueId || data.uniqueId || data.nickname || 'Alguém').slice(0, 40);
   const f = room.follow;
   const wait = f.lastAt + FOLLOW_MIN_GAP_MS - Date.now();
 
@@ -725,7 +751,7 @@ function handlePoll(req, res) {
   const kickInfo = kicked.get(code);
   if (kickInfo && !rooms.has(code)) {
     kickInfo.lastPoll = Date.now();
-    return res.status(200).json({ ok: false, error: kickInfo.reason, reason: kickInfo.reason, kicked: true });
+    return res.status(200).json({ ok: false, error: kickInfo.reason, reason: kickInfo.reason, kicked: true, ...slotCounts() });
   }
 
   let handle = String(body.tiktok || '').trim().replace(/^@+/, '');
@@ -754,9 +780,11 @@ function handlePoll(req, res) {
   }
 
   // Sala nova criada pelo poll tambem passa pela trava de vagas.
+  let newSlot = null;
   if (!rooms.has(code)) {
     const gate = admitRoom(code, key, body.isOwner === true, body.isPriorityVip === true);
     if (!gate.ok) return res.status(200).json(gate.body);
+    newSlot = gate.slot;
   }
 
   const existing = rooms.get(code);
@@ -768,6 +796,7 @@ function handlePoll(req, res) {
   if (!room) return fail(res, 'limite de salas atingido');
 
   room.lastPoll = Date.now();
+  if (newSlot) room.slot = newSlot;
   if (typeof body.isOwner === 'boolean') room.isOwner = body.isOwner;
   if (typeof body.isPriorityVip === 'boolean') room.isPriorityVip = body.isPriorityVip;
 
@@ -808,12 +837,17 @@ function handlePoll(req, res) {
   const topGifts = buildRanking(room, 'gifts', true); // presentes + LivePix
   const pick = (list) => (list.length ? { nick: list[0].user, count: list[0].points, tiktokUser: list[0].tiktokUser } : null);
 
+  for (const ev of batch) {
+    if (ev.type === 'follow') console.log(`[follow] ${ev.user} (sala ${room.code})`);
+  }
+
   return res.status(200).json({
     ok: true,
+    ...slotCounts(),
     cursor: String(newCursor),
     events: batch.map((ev) => ({
       id: ev.id,
-      nick: ev.type === 'follow' ? undefined : ev.nick, // follow usa so o campo user
+      nick: ev.type === 'follow' ? ev.user : ev.nick, // follow preenche nick e user
       user: ev.user,
       oldNick: ev.oldNick,
       newNick: ev.newNick,
@@ -1008,7 +1042,7 @@ async function handleConnect(req, res) {
 
     if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
 
-    // Trava de vagas: 1 dono (sempre entra) + 10 publicas com prioridade VIP.
+    // Trava de vagas: 1 dono (sempre entra) + 5 gratuitas + 5 Passe Criador.
     const isOwner = body.isOwner === true;
     const isPriorityVip = body.isPriorityVip === true;
     const gate = admitRoom(code, key, isOwner, isPriorityVip);
@@ -1021,6 +1055,7 @@ async function handleConnect(req, res) {
 
     room.isOwner = isOwner;
     room.isPriorityVip = isPriorityVip;
+    room.slot = gate.slot;
     room.lastPoll = Date.now();
     room.mode = 'direct';
     if (room.tiktok && room.tiktok.toLowerCase() !== key) {
@@ -1032,10 +1067,11 @@ async function handleConnect(req, res) {
     room.nextRetryAt = 0;
 
     const result = await connectRoom(room);
-    if (!result.ok) return res.status(200).json({ ok: false, error: OFFLINE_MSG });
+    if (!result.ok) return res.status(200).json({ ok: false, error: OFFLINE_MSG, ...slotCounts() });
     const state = room.conn && room.conn.state;
     return res.status(200).json({
       ok: true,
+      ...slotCounts(),
       connected: true,
       username: cleanUser,
       nickname: state?.roomInfo?.owner?.nickname || cleanUser,
