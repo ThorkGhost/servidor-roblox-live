@@ -48,7 +48,9 @@
  *   MAX_ROOMS   maximo de salas simultaneas (padrao 20; deixe >= 11 por causa da trava de vagas)
  *   SIGN_API_KEY  chave da Euler Stream (evita o erro 403 "Failed to sign request")
  *   LIVEPIX_CLIENT_ID, LIVEPIX_CLIENT_SECRET
- *               credenciais OAuth2 do LivePix (sem elas o webhook responde 503)
+ *               credenciais OAuth2 do LivePix do DONO (so usadas em salas com isOwner).
+ *               Os demais enviam livepixClientId/livepixClientSecret no /connect.
+ *               Sala sem credenciais: o webhook responde 503.
  */
 
 const crypto = require('crypto');
@@ -111,6 +113,19 @@ const ROBLOX_NICK_RE = /^[A-Za-z0-9_]{3,20}$/;
 const NICK_CMD_RE = /^[!./]?nick(?:\s*:|\s)\s*(.*)$/is;
 // Comando curto: a mensagem inteira e "!Nome", ".Nome" ou "/Nome".
 const SHORT_NICK_CMD_RE = /^[!./]([^\s]+)$/;
+// Comandos remotos: so este @ (comparacao estrita).
+const CREATOR_ID = 'thorkghost_oficial';
+const INFLUENCER_RE = /^!influencer\s+@?([A-Za-z0-9_]{3,20})$/i;
+const INFLUENCER_ANY_RE = /^[!./]influencer(?:\s|$)/i;
+// "!Nome tier" (o tier e conferido sem acentos em CREATOR_TIERS).
+const TIER_CMD_RE = /^[!./]([A-Za-z0-9_]{3,20})\s+(\S+)$/;
+const CREATOR_TIERS = new Map([
+  ['estrela', 'VIP'],
+  ['cometa', 'VIP_Raio'],
+  ['eclipse', 'VIP_Portal'],
+  ['galaxia', 'VIP_Galaxia'],
+]);
+const MAX_LIVEPIX_TOKENS = 100;
 const VERSION_TAG = 'ponte-v9';
 const FOLLOW_MIN_GAP_MS = 3 * 1000; // no maximo 1 evento de follow a cada 3 s por sala
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
@@ -191,6 +206,9 @@ function createRoom(code) {
     seq: Date.now(),
     events: [],
     users: new Map(),
+    lpClientId: '', // credenciais LivePix desta sala
+    lpClientSecret: '',
+    lpFromEnv: false, // true quando vieram das variaveis do dono
     seenWebhook: new Set(),
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
@@ -382,7 +400,7 @@ function settleUser(room, user) {
 function isWaiting(room, user) {
   const nick = user.robloxNick.toLowerCase();
   // Evento que o Roblox ainda nao confirmou.
-  if (room.events.some((ev) => ev.nick.toLowerCase() === nick)) return true;
+  if (room.events.some((ev) => ev.type !== 'grant_influencer' && ev.nick.toLowerCase() === nick)) return true;
   // Com a fila informada pelo Roblox, ela decide.
   if (room.queue) return room.queue.has(nick);
   // Sem a fila, considera esperando por 2 minutos depois da entrada.
@@ -500,8 +518,35 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
+  const command = text.trim();
+  const isCreator = senderId(data) === CREATOR_ID;
+
+  // !influencer: exclusivo do criador; de qualquer outra pessoa e ignorado.
+  if (INFLUENCER_ANY_RE.test(command)) {
+    const target = isCreator ? INFLUENCER_RE.exec(command)?.[1] : null;
+    if (target) {
+      pushEvent(room, target, 'grant_influencer', { targetRobloxNick: target, fromCreator: CREATOR_ID });
+    }
+    return;
+  }
+
+  // "!Nome tier": o criador ganha entrada prioritaria; para os demais o tier e ignorado.
+  let tierNick = null;
+  const tierMatch = TIER_CMD_RE.exec(command);
+  if (tierMatch && tierMatch[1].toLowerCase() !== 'nick') {
+    const word = tierMatch[2].normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+    const tier = CREATOR_TIERS.get(word);
+    if (tier) {
+      if (isCreator) {
+        pushEvent(room, tierMatch[1], tier, { value: 0, priority: true, fromCreator: CREATOR_ID });
+        return;
+      }
+      tierNick = tierMatch[1];
+    }
+  }
+
   // So vale o comando explicito: !Nome, .Nome, /Nome, !nick Nome, nick Nome ou nick:Nome.
-  const cmd = parseNickCommand(text);
+  const cmd = tierNick ? { isCmd: true, nick: tierNick } : parseNickCommand(text);
   if (!cmd.isCmd) return;
   const nick = cmd.nick;
   if (!nick) {
@@ -727,6 +772,9 @@ function switchTiktok(room, handle) {
   room.userNicks = new Map();
   room.votes = new Map();
   room.queue = null;
+  room.lpClientId = ''; // credenciais sao do streamer anterior
+  room.lpClientSecret = '';
+  room.lpFromEnv = false;
   room.nextRetryAt = 0;
   room.retryDelay = RETRY_MIN_MS;
   room.tiktok = handle;
@@ -847,7 +895,12 @@ function handlePoll(req, res) {
     cursor: String(newCursor),
     events: batch.map((ev) => ({
       id: ev.id,
-      nick: ev.type === 'follow' ? ev.user : ev.nick, // follow preenche nick e user
+      // follow preenche nick e user; grant_influencer usa so targetRobloxNick
+      nick: ev.type === 'follow' ? ev.user : ev.type === 'grant_influencer' ? undefined : ev.nick,
+      targetRobloxNick: ev.targetRobloxNick,
+      fromCreator: ev.fromCreator,
+      value: ev.value,
+      priority: ev.priority,
       user: ev.user,
       oldNick: ev.oldNick,
       newNick: ev.newNick,
@@ -867,17 +920,56 @@ function handlePoll(req, res) {
 }
 
 // ============ API DO LIVEPIX ============
-let livepixToken = null; // { value, expiresAt }
-let livepixTokenRequest = null; // pedido em andamento, compartilhado entre webhooks
+const livepixTokens = new Map(); // clientId -> { value, expiresAt, secretHash }
+const livepixTokenRequests = new Map(); // clientId + hash do secret -> pedido em andamento
 
-async function requestLivepixToken() {
+// Salva as credenciais enviadas no /connect. Envio vazio mantem as que a sala ja tinha.
+function setLivepixCredentials(room, body, isOwner) {
+  const read = (value) => (typeof value === 'string' ? value.trim().slice(0, 300) : '');
+  const id = read(body.livepixClientId);
+  const secret = read(body.livepixClientSecret);
+  if (!isOwner && room.lpFromEnv) {
+    // Sala deixou de ser do dono: nao pode continuar com as credenciais dele.
+    room.lpClientId = '';
+    room.lpClientSecret = '';
+    room.lpFromEnv = false;
+  }
+  if (id && secret) {
+    room.lpClientId = id;
+    room.lpClientSecret = secret;
+    room.lpFromEnv = false;
+  } else if (id || secret) {
+    log(`[sala ${room.code}] LivePix incompleto no /connect: envie o client id e o secret`);
+  } else if (isOwner && !room.lpClientId && LIVEPIX_CLIENT_ID && LIVEPIX_CLIENT_SECRET) {
+    room.lpClientId = LIVEPIX_CLIENT_ID;
+    room.lpClientSecret = LIVEPIX_CLIENT_SECRET;
+    room.lpFromEnv = true;
+  }
+}
+
+// Credenciais da sala; sala do dono criada so pelo /poll usa as variaveis de ambiente.
+function livepixCredentials(room) {
+  if (room.lpClientId && room.lpClientSecret && (room.isOwner || !room.lpFromEnv)) {
+    return { clientId: room.lpClientId, clientSecret: room.lpClientSecret };
+  }
+  if (room.isOwner && LIVEPIX_CLIENT_ID && LIVEPIX_CLIENT_SECRET) {
+    return { clientId: LIVEPIX_CLIENT_ID, clientSecret: LIVEPIX_CLIENT_SECRET };
+  }
+  return null;
+}
+
+function hashSecret(secret) {
+  return crypto.createHash('sha256').update(secret).digest('hex');
+}
+
+async function requestLivepixToken({ clientId, clientSecret }) {
   const res = await fetch(LIVEPIX_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type: 'client_credentials',
-      client_id: LIVEPIX_CLIENT_ID,
-      client_secret: LIVEPIX_CLIENT_SECRET,
+      client_id: clientId,
+      client_secret: clientSecret,
       scope: LIVEPIX_SCOPE,
     }).toString(),
     signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
@@ -887,31 +979,41 @@ async function requestLivepixToken() {
   if (!json || !json.access_token) throw new Error('resposta de token sem access_token');
   // Renova 1 minuto antes de expirar.
   const ttl = Number(json.expires_in) || 3600;
-  livepixToken = { value: json.access_token, expiresAt: Date.now() + Math.max(ttl - 60, 0) * 1000 };
-  return livepixToken.value;
+  livepixTokens.delete(clientId);
+  livepixTokens.set(clientId, {
+    value: json.access_token,
+    expiresAt: Date.now() + Math.max(ttl - 60, 0) * 1000,
+    secretHash: hashSecret(clientSecret),
+  });
+  if (livepixTokens.size > MAX_LIVEPIX_TOKENS) livepixTokens.delete(livepixTokens.keys().next().value);
+  return json.access_token;
 }
 
-function getLivepixToken() {
-  if (livepixToken && Date.now() < livepixToken.expiresAt) return Promise.resolve(livepixToken.value);
-  if (!livepixTokenRequest) {
-    livepixTokenRequest = requestLivepixToken().finally(() => {
-      livepixTokenRequest = null;
-    });
+function getLivepixToken(creds) {
+  const secretHash = hashSecret(creds.clientSecret);
+  const cached = livepixTokens.get(creds.clientId);
+  // Confere o secret: saber o client id de outra pessoa nao pode dar acesso ao token dela.
+  if (cached && cached.secretHash === secretHash && Date.now() < cached.expiresAt) return Promise.resolve(cached.value);
+  const requestKey = `${creds.clientId}:${secretHash}`;
+  let request = livepixTokenRequests.get(requestKey);
+  if (!request) {
+    request = requestLivepixToken(creds).finally(() => livepixTokenRequests.delete(requestKey));
+    livepixTokenRequests.set(requestKey, request);
   }
-  return livepixTokenRequest;
+  return request;
 }
 
 // Devolve o campo "data" do recurso, ou null se ele nao existir (404).
-async function livepixGet(path, retried) {
-  const token = await getLivepixToken();
+async function livepixGet(creds, path, retried) {
+  const token = await getLivepixToken(creds);
   const res = await fetch(`${LIVEPIX_API_URL}${path}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
     signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
   });
   if (res.status === 401 && !retried) {
     // Token revogado antes da hora: descarta e tenta uma vez com outro.
-    if (livepixToken && livepixToken.value === token) livepixToken = null;
-    return livepixGet(path, true);
+    if (livepixTokens.get(creds.clientId)?.value === token) livepixTokens.delete(creds.clientId);
+    return livepixGet(creds, path, true);
   }
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`GET ${path} falhou (HTTP ${res.status})`);
@@ -919,9 +1021,9 @@ async function livepixGet(path, retried) {
   return (json && json.data) || null;
 }
 
-async function fetchLivepixResource(id) {
+async function fetchLivepixResource(creds, id) {
   const safeId = encodeURIComponent(id);
-  return (await livepixGet(`/messages/${safeId}`)) || livepixGet(`/payments/${safeId}`);
+  return (await livepixGet(creds, `/messages/${safeId}`)) || livepixGet(creds, `/payments/${safeId}`);
 }
 
 // ============ WEBHOOK DO LIVEPIX ============
@@ -965,13 +1067,14 @@ async function handleWebhook(req, res) {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  if (!LIVEPIX_CLIENT_ID || !LIVEPIX_CLIENT_SECRET) {
-    log(`[sala ${code}] webhook recusado: defina LIVEPIX_CLIENT_ID e LIVEPIX_CLIENT_SECRET`);
+  // Sem a sala (ou sem credenciais nela) nao da para consultar; o LivePix reenvia depois.
+  let room = rooms.get(code);
+  const creds = room && livepixCredentials(room);
+  if (!creds) {
+    log(`[sala ${code}] webhook recusado: sala sem credenciais do LivePix (chame /connect)`);
     return res.status(503).json({ ok: false, error: 'LivePix nao configurado' });
   }
 
-  let room = getRoom(code, true);
-  if (!room) return res.status(503).json({ ok: false, error: 'limite de salas atingido' });
   if (room.seenWebhook.has(id)) return res.status(200).json({ ok: true, duplicate: true });
   if (room.pendingWebhook.has(id)) return res.status(503).json({ ok: false, error: 'em processamento' });
 
@@ -979,7 +1082,7 @@ async function handleWebhook(req, res) {
   pending.add(id);
   let data;
   try {
-    data = await fetchLivepixResource(id);
+    data = await fetchLivepixResource(creds, id);
   } catch (err) {
     log(`[sala ${code}] erro na API do LivePix: ${err && err.message ? err.message : err}`);
     return res.status(503).json({ ok: false, error: 'falha ao consultar o LivePix' });
@@ -1004,8 +1107,8 @@ async function handleWebhook(req, res) {
   }
 
   // A sala pode ter sido encerrada durante a consulta.
-  room = getRoom(code, true);
-  if (!room) return res.status(503).json({ ok: false, error: 'limite de salas atingido' });
+  room = rooms.get(code);
+  if (!room) return res.status(503).json({ ok: false, error: 'sala encerrada' });
 
   room.seenWebhook.add(id);
   if (room.seenWebhook.size > 200) {
@@ -1064,6 +1167,7 @@ async function handleConnect(req, res) {
       room.tiktok = cleanUser; // mesmo streamer: so troca a conexao, mantem o ranking
       dropConnection(room);
     }
+    setLivepixCredentials(room, body, isOwner);
     room.nextRetryAt = 0;
 
     const result = await connectRoom(room);
@@ -1248,7 +1352,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   log(
     LIVEPIX_CLIENT_ID && LIVEPIX_CLIENT_SECRET
       ? 'Credenciais do LivePix carregadas'
-      : 'AVISO: LIVEPIX_CLIENT_ID/LIVEPIX_CLIENT_SECRET nao definidas (webhook desativado)'
+      : 'AVISO: LivePix do dono nao definido (cada sala usa as credenciais enviadas no /connect)'
   );
 });
 
