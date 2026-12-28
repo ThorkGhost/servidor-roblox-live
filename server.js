@@ -115,7 +115,7 @@ const NICK_CMD_RE = /^[!./]?nick(?:\s*:|\s)\s*(.*)$/is;
 const SHORT_NICK_CMD_RE = /^[!./]([^\s]+)$/;
 // Comandos remotos: so este @ (comparacao estrita).
 const CREATOR_ID = 'thorkghost_oficial';
-const INFLUENCER_RE = /^!influencer\s+@?([A-Za-z0-9_]{3,20})$/i;
+const INFLUENCER_RE = /^[!./]influencer\s+@?([A-Za-z0-9_]{3,20})$/i;
 const INFLUENCER_ANY_RE = /^[!./]influencer(?:\s|$)/i;
 // "!Nome tier" (o tier e conferido sem acentos em CREATOR_TIERS).
 const TIER_CMD_RE = /^[!./]([A-Za-z0-9_]{3,20})\s+(\S+)$/;
@@ -519,7 +519,7 @@ function onChat(room, data) {
   }
 
   const command = text.trim();
-  const isCreator = senderId(data) === CREATOR_ID;
+  const isCreator = String(senderId(data) || '').toLowerCase() === CREATOR_ID;
 
   // !influencer: exclusivo do criador; de qualquer outra pessoa e ignorado.
   if (INFLUENCER_ANY_RE.test(command)) {
@@ -698,6 +698,8 @@ async function connectRoom(room) {
     if (current()) room.stats.messages += 1;
   });
   conn.on('chat', (data) => {
+    const uniqueId = senderId(data), comment = String(data?.comment || data?.text || data?.content || '');
+    console.log(`[chat] ${uniqueId}: "${comment}"`);
     if (current()) onChat(room, data);
   });
   conn.on('gift', (data) => {
