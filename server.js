@@ -43,6 +43,7 @@
  *   /connect e /poll devolvem { freeCount, maxFree, vipCount, maxVip }.
  *
  * Checagem rapida de perfil:
+ *   GET /check?user=@canal&platform=youtube -> { ok: true, platform: "youtube", nickname, isLive }
  *   GET /check?user=nome   (protegida pela mesma BRIDGE_KEY: ?key=...&user=nome)
  *                     -> { ok: true, username, nickname, isLive }
  *                     -> { ok: false, error: "Perfil não encontrado" }
@@ -1561,11 +1562,43 @@ function parseProfileHtml(html) {
   return { found, nickname, isLive: /^\d+$/.test(roomId) && Number(roomId) > 0 };
 }
 
+// Nome do canal e se esta ao vivo. Devolve null se nao encontrar.
+async function checkYouTubeProfile(raw) {
+  const target = await resolveYouTube(raw);
+  if (!target) return null;
+  const get = async (url) => {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'pt-BR,pt;q=0.9', Cookie: 'SOCS=CAI' },
+      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+    });
+    return r.ok ? r.text() : '';
+  };
+  const decode = (t) =>
+    t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const isLiveHtml = (html) => /"isLiveNow":true/.test(html);
+
+  if (target.type === 'liveId') {
+    const video = `https://www.youtube.com/watch?v=${target.id}`;
+    const info = await get(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(video)}`);
+    if (!info) return null;
+    return { nickname: String(JSON.parse(info).author_name || ''), isLive: isLiveHtml(await get(video)) };
+  }
+  const base = `https://www.youtube.com/channel/${target.id}`;
+  const [channel, live] = await Promise.all([get(base), get(`${base}/live`).catch(() => '')]);
+  const title = /<meta property="og:title" content="([^"]*)"/.exec(channel);
+  return title ? { nickname: decode(title[1]), isLive: isLiveHtml(live) } : null;
+}
+
 async function handleCheck(req, res) {
   try {
     if (!keyOk(req)) return fail(res, 'chave invalida');
 
     const raw = req.query && typeof req.query.user === 'string' ? req.query.user : '';
+    if (req.query.platform === 'youtube') {
+      const profile = await checkYouTubeProfile(raw);
+      if (!profile || !profile.nickname) return res.status(200).json({ ok: false, error: NOT_FOUND_MSG, platform: 'youtube' });
+      return res.status(200).json({ ok: true, platform: 'youtube', username: raw.slice(0, 40), ...profile });
+    }
     const cleanUser = cleanTiktokUser(raw);
     if (!TIKTOK_RE.test(cleanUser)) return fail(res, NOT_FOUND_MSG);
 
