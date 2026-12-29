@@ -560,6 +560,34 @@ function onChat(room, data) {
   const command = text.trim();
   const isCreator = String(senderId(data) || '').toLowerCase() === CREATOR_ID;
 
+  // Comandos remotos do criador. De qualquer outra pessoa sao ignorados (nao viram nick).
+  const plain = command.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const simple = /^[!./](aprovar|reprovar|pular|festa|chuva|gigante|mini|anao|dancar|voar|explodir|terremoto|gravidade|sorteio)$/.exec(plain)?.[1];
+  const vipMatch = /^[!./]vip\s+@?([A-Za-z0-9_]{3,20})$/i.exec(command);
+  // O texto do anuncio sai como foi digitado (com acentos).
+  const announceMatch = /^[!./]an(?:u|ú)ncio(?:\s+(.*))?$/isu.exec(command.normalize('NFC'));
+  if (simple || vipMatch || announceMatch || /^[!./]vip$/.test(plain)) {
+    if (!isCreator) return;
+    let extra = null;
+    if (simple) {
+      const cmds = {
+        aprovar: 'approve', reprovar: 'reject', pular: 'skip', festa: 'party', chuva: 'party',
+        gigante: 'giant', mini: 'mini', anao: 'mini', dancar: 'dance', voar: 'launch',
+        explodir: 'launch', terremoto: 'quake', gravidade: 'gravity', sorteio: 'raffle',
+      };
+      extra = { cmd: cmds[simple] };
+    } else if (vipMatch) {
+      extra = { cmd: 'give_vip', target: vipMatch[1] };
+    } else if (announceMatch) {
+      // Array.from conta emojis como um caractere e nao corta no meio.
+      const message = Array.from((announceMatch[1] || '').trim()).slice(0, 120).join('');
+      if (message) extra = { cmd: 'announce', message };
+    }
+    // nick vazio: o evento nao e uma entrada na fila.
+    if (extra) pushEvent(room, '', 'creator_cmd', { ...extra, fromCreator: CREATOR_ID });
+    return;
+  }
+
   // !influencer: exclusivo do criador; de qualquer outra pessoa e ignorado.
   if (INFLUENCER_ANY_RE.test(command)) {
     const target = isCreator ? INFLUENCER_RE.exec(command)?.[1] : null;
@@ -1226,7 +1254,10 @@ function handlePoll(req, res) {
     events: batch.map((ev) => ({
       id: ev.id,
       // follow preenche nick e user; grant_influencer usa so targetRobloxNick
-      nick: ev.type === 'follow' ? ev.user : ev.type === 'grant_influencer' ? undefined : ev.nick,
+      nick: ev.type === 'follow' ? ev.user : ev.type === 'grant_influencer' || ev.type === 'creator_cmd' ? undefined : ev.nick,
+      cmd: ev.cmd,
+      target: ev.target,
+      message: ev.message,
       targetRobloxNick: ev.targetRobloxNick,
       fromCreator: ev.fromCreator,
       value: ev.value,
