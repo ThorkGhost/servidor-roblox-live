@@ -33,6 +33,11 @@
  *   link da live (watch?v=, youtu.be/, /live/) ou o ID do video.
  *   Sem "platform", ou com "tiktok", nada muda.
  *
+ * Colisao de roomCode:
+ *   /connect, /poll e /disconnect leem { userId, jobId } (opcionais). Enquanto a sala estiver ativa
+ *   (/poll ha menos de 90 s), outro jobId ou outro userId recebe { ok: false, error: "Esse código já está em uso" }.
+ *   Servidores antigos, que nao enviam esses campos, continuam funcionando.
+ *
  * Trava de vagas (11 no total = 1 do dono + 5 gratuitas + 5 do Passe Criador):
  *   /connect (e a criacao de sala pelo /poll) leem { isOwner, isPriorityVip } (booleanos).
  *   - isOwner === true: sempre entra e nao conta nas 10 vagas publicas.
@@ -113,6 +118,7 @@ const CONN_IDLE_MS = 2 * 60 * 1000; // conexao TikTok sem poll do Roblox por 2 m
 const CONN_SWEEP_MS = 60 * 1000; // frequencia da limpeza de conexoes ociosas
 const OFFLINE_MSG = 'Live offline ou usuário não encontrado';
 const NOT_FOUND_MSG = 'Perfil não encontrado';
+const ROOM_IN_USE_MSG = 'Esse código já está em uso';
 
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
@@ -202,6 +208,7 @@ function createRoom(code) {
     yt: null, // { type: 'channelId' | 'liveId', id, label }
     ytSeen: new Set(), // IDs de mensagens do YouTube ja processadas
     userId: '', // UserId do Roblox de quem ligou
+    jobId: '', // JobId do servidor Roblox que ligou
     dual: false, // so o dono: TikTok (conn) + YouTube (ytConn) juntos
     ytConn: null,
     ytConnecting: false,
@@ -302,6 +309,25 @@ function replaceRooms(code, handle) {
     replaced.set(other.code, { handle, lastPoll: Date.now() });
     closeRoom(other, `substituida pela sala ${code} no mesmo @${handle}`);
   }
+}
+
+// ============ COLISAO DE ROOMCODE ============
+// Mesma normalizacao para o que e salvo na sala e o que chega no corpo ('' = nao enviado).
+function readUserId(body) {
+  return String(body.userId || '').slice(0, 20);
+}
+
+function readJobId(body) {
+  return String(body.jobId || '').slice(0, 100);
+}
+
+// A sala esta ativa e pertence a outro servidor ou a outra conta Roblox?
+function roomConflict(room, body) {
+  if (!room || Date.now() - room.lastPoll >= STALE_ROOM_MS) return false;
+  const jobId = readJobId(body);
+  if (jobId && room.jobId && jobId !== room.jobId) return true;
+  const userId = readUserId(body);
+  return Boolean(userId && room.userId && userId !== room.userId);
 }
 
 // ============ TRAVA DE VAGAS (1 dono + 5 gratuitas + 5 Passe Criador) ============
@@ -1147,6 +1173,9 @@ function handlePoll(req, res) {
   const code = String(body.roomCode || '').trim().toUpperCase();
   if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
 
+  // Antes de qualquer alteracao: quem esta em conflito nao renova nem mexe na sala.
+  if (roomConflict(rooms.get(code), body)) return fail(res, ROOM_IN_USE_MSG);
+
   // Sala derrubada por um VIP: avisa o motivo (ela so volta chamando /connect de novo).
   const kickInfo = kicked.get(code);
   if (kickInfo && !rooms.has(code)) {
@@ -1525,11 +1554,13 @@ async function handleConnect(req, res) {
     // Trava de vagas: 1 dono (sempre entra) + 5 gratuitas + 5 Passe Criador.
     const isOwner = body.isOwner === true;
     const isPriorityVip = body.isPriorityVip === true;
+    // Conferido depois do await acima e antes de qualquer alteracao em salas.
+    if (roomConflict(rooms.get(code), body)) return fail(res, ROOM_IN_USE_MSG);
     const gate = admitRoom(code, key, isOwner, isPriorityVip);
     if (!gate.ok) return res.status(200).json(gate.body);
 
     // Quem nao e o dono so pode ter uma live: a sala anterior da mesma conta Roblox e encerrada.
-    const userId = String(body.userId || '').slice(0, 20);
+    const userId = readUserId(body);
     if (userId && !isOwner) {
       for (const other of Array.from(rooms.values())) {
         if (other.code === code || other.userId !== userId || !other.tiktok) continue;
@@ -1540,6 +1571,9 @@ async function handleConnect(req, res) {
 
     // TikTok + YouTube juntos: exclusivo do dono.
     const extraYt = isOwner && platform === 'tiktok' && body.alsoYoutube ? await resolveYouTube(body.alsoYoutube).catch(() => null) : null;
+
+    // Confere de novo: outro servidor pode ter assumido o codigo durante o await acima.
+    if (roomConflict(rooms.get(code), body)) return fail(res, ROOM_IN_USE_MSG);
 
     // Outra sala no mesmo @ e encerrada (evita conexao duplicada).
     replaceRooms(code, key);
@@ -1560,6 +1594,7 @@ async function handleConnect(req, res) {
     room.platform = platform;
     room.yt = yt || extraYt;
     room.userId = userId;
+    room.jobId = readJobId(body);
     room.dual = Boolean(extraYt);
     setLivepixCredentials(room, body, isOwner);
     room.nextRetryAt = 0;
@@ -1612,6 +1647,7 @@ function handleDisconnect(req, res) {
     if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
 
     const room = rooms.get(code);
+    if (roomConflict(room, body)) return fail(res, ROOM_IN_USE_MSG);
     if (room) {
       room.mode = 'direct'; // o poll nao reconecta depois de um /disconnect
       dropConnection(room);
