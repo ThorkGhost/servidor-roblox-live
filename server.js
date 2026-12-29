@@ -156,6 +156,11 @@ function keyOk(req) {
   return safeEqual(sent, BRIDGE_KEY);
 }
 
+// Chave so do webhook de uma sala: os Hosts nao precisam conhecer a BRIDGE_KEY.
+function webhookToken(code) {
+  return crypto.createHmac('sha256', BRIDGE_KEY || 'sem-chave').update(`webhook:${code}`).digest('hex').slice(0, 32);
+}
+
 function safeDisconnect(conn) {
   if (!conn) return;
   if (conn instanceof LiveChat) {
@@ -1382,9 +1387,11 @@ function extractNick(message) {
 // O webhook so traz o ID: a mensagem e o valor vem da API, nunca do corpo recebido.
 // Responder 4xx/5xx faz o LivePix reenviar, entao falhas temporarias devolvem 503.
 async function handleWebhook(req, res) {
-  if (!keyOk(req)) return res.status(401).json({ ok: false, error: 'chave invalida' });
-
   const code = String(req.params.roomCode || '').trim().toUpperCase();
+  const token = req.query && typeof req.query.t === 'string' ? req.query.t : '';
+  if (!keyOk(req) && !safeEqual(token, webhookToken(code))) {
+    return res.status(401).json({ ok: false, error: 'chave invalida' });
+  }
   if (!ROOM_RE.test(code)) return res.status(400).json({ ok: false, error: 'roomCode invalido' });
 
   const payload = req.body && typeof req.body === 'object' ? req.body : {};
@@ -1544,6 +1551,7 @@ async function handleConnect(req, res) {
         isLive: true,
         tiktokUser: yt.label,
         tiktokConnected: true,
+      webhookToken: webhookToken(code),
       });
     }
     const state = room.conn && room.conn.state;
@@ -1556,6 +1564,7 @@ async function handleConnect(req, res) {
       isLive: true,
       tiktokUser: cleanUser,
       tiktokConnected: true,
+      webhookToken: webhookToken(code),
     });
   } catch (err) {
     log('erro em /connect:', err && err.message ? err.message : err);
