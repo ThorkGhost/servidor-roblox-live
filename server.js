@@ -68,7 +68,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const { TikTokLiveConnection, SignConfig } = require('tiktok-live-connector');
-const { LiveChat } = require('youtube-chat');
+const { LiveChat } = require('youtube-chat-next');
 
 // ============ CONFIGURACAO ============
 const PORT = Number(process.env.PORT) || 3000;
@@ -902,29 +902,90 @@ function parseYouTubeInput(value) {
   return YT_HANDLE_RE.test(handle) ? { path: `@${encodeURIComponent(handle)}` } : null;
 }
 
+// Motivo detalhado de um erro (tipo, mensagem, HTTP e causa de rede) para o log do Render.
+function describeError(err) {
+  if (!err) return 'erro desconhecido';
+  const parts = [`${err.name || 'Error'}: ${err.message || String(err)}`];
+  const status = (err.response && err.response.status) || err.status;
+  if (status) parts.push(`HTTP ${status}`);
+  if (err.code) parts.push(`codigo ${err.code}`);
+  if (err.cause) parts.push(`causa: ${err.cause.code || err.cause.message || err.cause}`);
+  return parts.join(' | ');
+}
+
+// Baixa uma pagina publica do YouTube. Devolve o HTML, ou '' (com o motivo no log).
+async function fetchYouTubePage(url) {
+  try {
+    const page = await fetch(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+        Accept: 'text/html',
+        Cookie: 'CONSENT=YES+cb; SOCS=CAI', // evita a tela de consentimento
+      },
+      signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
+    });
+    if (!page.ok) {
+      log(`[youtube] ${url} respondeu HTTP ${page.status}`);
+      return '';
+    }
+    return await page.text();
+  } catch (err) {
+    log(`[youtube] falha ao abrir ${url}: ${describeError(err)}`);
+    return '';
+  }
+}
+
+// Identificadores do proprio canal (confiaveis).
+const YT_OWN_ID_PATTERNS = [
+  /<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/,
+  /"externalId":"(UC[A-Za-z0-9_-]{22})"/,
+];
+// Dono do video quando /live abre a pagina da transmissao.
+const YT_VIDEO_OWNER_RE = /"videoDetails":\{[^{}]*?"channelId":"(UC[A-Za-z0-9_-]{22})"/;
+// Ultimo recurso: podem apontar para outro canal citado na pagina.
+const YT_FALLBACK_ID_PATTERNS = [
+  /"channelId":"(UC[A-Za-z0-9_-]{22})"/,
+  /"browseId":"(UC[A-Za-z0-9_-]{22})"/,
+];
+
+function findChannelId(html, patterns) {
+  for (const re of patterns) {
+    const m = re.exec(html);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 // Devolve { type, id, label } ou null. Para @handle, le o channelId no HTML publico do canal.
 async function resolveYouTube(value) {
   const parsed = parseYouTubeInput(value);
-  if (!parsed) return null;
+  if (!parsed) {
+    log(`[youtube] entrada invalida: ${JSON.stringify(String(value || '').slice(0, 100))}`);
+    return null;
+  }
   const label = String(value).trim().slice(0, 100);
   if (parsed.liveId) return { type: 'liveId', id: parsed.liveId, label };
   if (parsed.channelId) return { type: 'channelId', id: parsed.channelId, label };
 
-  const page = await fetch(`https://www.youtube.com/${parsed.path}`, {
-    headers: {
-      'User-Agent': BROWSER_UA,
-      'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-      Accept: 'text/html',
-      Cookie: 'SOCS=CAI', // evita a tela de consentimento em alguns paises
-    },
-    signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
-  });
-  if (!page.ok) return null;
-  const html = await page.text();
-  const m =
-    /<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/.exec(html) ||
-    /"externalId":"(UC[A-Za-z0-9_-]{22})"/.exec(html);
-  return m ? { type: 'channelId', id: m[1], label } : null;
+  const base = `https://www.youtube.com/${parsed.path}`;
+  const main = await fetchYouTubePage(base);
+  let id = findChannelId(main, YT_OWN_ID_PATTERNS);
+  if (!id) {
+    const live = await fetchYouTubePage(`${base}/live`);
+    id =
+      findChannelId(live, [YT_VIDEO_OWNER_RE, ...YT_OWN_ID_PATTERNS]) ||
+      findChannelId(main, YT_FALLBACK_ID_PATTERNS) ||
+      findChannelId(live, YT_FALLBACK_ID_PATTERNS);
+    if (!id) {
+      const consent = /consent\.youtube\.com|google\.com\/sorry/.test(main + live);
+      log(
+        `[youtube] channelId nao encontrado para ${label} (pagina: ${main.length} bytes, /live: ${live.length} bytes` +
+          `${consent ? ', YouTube devolveu tela de consentimento ou bloqueio' : ''})`
+      );
+    }
+  }
+  return id ? { type: 'channelId', id, label } : null;
 }
 
 function youtubeText(chatItem) {
@@ -1047,7 +1108,7 @@ async function connectYouTube(room, extra = false) {
   const gen = room[genKey];
   const current = () => !room.closed && room[genKey] === gen;
   const since = Date.now() - YT_HISTORY_MARGIN_MS;
-  let lastError = '';
+  let lastError = null;
   let errors = 0;
   let lastErrorAt = 0;
   let timer = null;
@@ -1057,17 +1118,24 @@ async function connectYouTube(room, extra = false) {
   try {
     liveChat = new LiveChat(target.type === 'liveId' ? { liveId: target.id } : { channelId: target.id });
     liveChat.on('error', (err) => {
-      lastError = err && err.message ? err.message : String(err);
+      lastError = err;
       if (!current() || room[connKey] !== liveChat) return;
       const now = Date.now();
       errors = now - lastErrorAt < 10 * 1000 ? errors + 1 : 1;
       lastErrorAt = now;
-      if (errors === 1) log(`[sala ${room.code}] erro YouTube ${target.label}: ${lastError}`);
+      if (errors === 1) log(`[sala ${room.code}] erro YouTube ${target.label}: ${describeError(err)}`);
       if (errors >= YT_MAX_ERRORS) {
         log(`[sala ${room.code}] live do YouTube ${target.label} encerrada ou indisponivel`);
         if (extra) dropExtraYouTube(room);
         else dropConnection(room);
       }
+    });
+    // A youtube-chat-next encerra sozinha (fim da live ou 5 erros seguidos) e avisa por 'end'.
+    liveChat.on('end', (reason) => {
+      if (!current() || room[connKey] !== liveChat) return;
+      log(`[sala ${room.code}] chat do YouTube ${target.label} encerrado: ${reason || 'sem motivo informado'}`);
+      if (extra) dropExtraYouTube(room);
+      else dropConnection(room);
     });
     liveChat.on('chat', (chatItem) => {
       if (!current()) return;
@@ -1096,7 +1164,7 @@ async function connectYouTube(room, extra = false) {
         reject(new Error('tempo esgotado ao conectar'));
       }, CONNECT_TIMEOUT_MS);
     });
-    if (!(await Promise.race([starting, timeout]))) throw new Error(lastError || 'live nao encontrada');
+    if (!(await Promise.race([starting, timeout]))) throw lastError || new Error('live nao encontrada');
     if (!current()) {
       stopYouTube(liveChat);
       return { ok: false, error: 'conexao substituida' };
@@ -1107,7 +1175,7 @@ async function connectYouTube(room, extra = false) {
   } catch (err) {
     if (liveChat) stopYouTube(liveChat);
     const message = err && err.message ? err.message : String(err);
-    if (current()) log(`[sala ${room.code}] nao conectou no YouTube ${target.label}: ${message}`);
+    if (current()) log(`[sala ${room.code}] nao conectou no YouTube ${target.label} (${target.type} ${target.id}): ${describeError(err)}`);
     return { ok: false, error: message };
   } finally {
     clearTimeout(timer);
@@ -1570,7 +1638,10 @@ async function handleConnect(req, res) {
     }
 
     // TikTok + YouTube juntos: exclusivo do dono.
-    const extraYt = isOwner && platform === 'tiktok' && body.alsoYoutube ? await resolveYouTube(body.alsoYoutube).catch(() => null) : null;
+    const extraYt = isOwner && platform === 'tiktok' && body.alsoYoutube ? await resolveYouTube(body.alsoYoutube).catch((err) => {
+      log(`[sala ${code}] nao resolveu o YouTube extra: ${describeError(err)}`);
+      return null;
+    }) : null;
 
     // Confere de novo: outro servidor pode ter assumido o codigo durante o await acima.
     if (roomConflict(rooms.get(code), body)) return fail(res, ROOM_IN_USE_MSG);
