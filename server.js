@@ -27,6 +27,12 @@
  *   ficar false, o Roblox chama /connect de novo. O campo "tiktok" do /poll passa
  *   a ser opcional (e ignorado nessas salas).
  *
+ * YouTube (opcional):
+ *   POST /connect { "roomCode": "...", "platform": "youtube", "youtubeInput": "@Canal" }
+ *   youtubeInput (ou tiktokUser) aceita @handle, Channel ID (UC...), link do canal,
+ *   link da live (watch?v=, youtu.be/, /live/) ou o ID do video.
+ *   Sem "platform", ou com "tiktok", nada muda.
+ *
  * Trava de vagas (11 no total = 1 do dono + 5 gratuitas + 5 do Passe Criador):
  *   /connect (e a criacao de sala pelo /poll) leem { isOwner, isPriorityVip } (booleanos).
  *   - isOwner === true: sempre entra e nao conta nas 10 vagas publicas.
@@ -56,6 +62,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const { TikTokLiveConnection, SignConfig } = require('tiktok-live-connector');
+const { LiveChat } = require('youtube-chat');
 
 // ============ CONFIGURACAO ============
 const PORT = Number(process.env.PORT) || 3000;
@@ -150,6 +157,10 @@ function keyOk(req) {
 
 function safeDisconnect(conn) {
   if (!conn) return;
+  if (conn instanceof LiveChat) {
+    stopYouTube(conn);
+    return;
+  }
   try {
     conn.removeAllListeners();
     conn.on('error', () => {}); // evita excecao de 'error' sem ouvinte apos remover os listeners
@@ -180,7 +191,10 @@ const kicked = new Map();
 function createRoom(code) {
   return {
     code,
-    tiktok: null,
+    tiktok: null, // no YouTube guarda a chave interna "yt:<id>"
+    platform: 'tiktok',
+    yt: null, // { type: 'channelId' | 'liveId', id, label }
+    ytSeen: new Set(), // IDs de mensagens do YouTube ja processadas
     goals: {
       low: DEFAULT_GOAL,
       mid: DEFAULT_GOAL_MID,
@@ -675,6 +689,7 @@ function onSocial(room, data) {
 async function connectRoom(room) {
   const handle = room.tiktok;
   if (!handle) return { ok: false, error: 'sem usuario' };
+  if (room.platform === 'youtube') return connectYouTube(room);
   if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY; // sempre antes de conectar
   room.connecting = true;
   room.connGen += 1;
@@ -756,6 +771,267 @@ async function connectRoom(room) {
   }
 }
 
+// ============ YOUTUBE ============
+const YT_CHANNEL_RE = /^UC[A-Za-z0-9_-]{22}$/;
+const YT_VIDEO_RE = /^[A-Za-z0-9_-]{11}$/;
+const YT_HANDLE_RE = /^[\p{L}\p{M}\p{N}_.\-·]{3,100}$/u;
+const YT_MAX_SEEN = 2000;
+const YT_MAX_ERRORS = 15; // erros seguidos (um por segundo) ate considerar a live encerrada
+const YT_HISTORY_MARGIN_MS = 5 * 1000; // ignora mensagens anteriores a conexao
+
+function stopYouTube(liveChat) {
+  try {
+    liveChat.removeAllListeners();
+    liveChat.on('error', () => {});
+    liveChat.stop();
+  } catch (err) {
+    // ignora: o chat ja pode estar parado
+  }
+}
+
+// Entende o que foi digitado. Devolve { liveId }, { channelId }, { path } (pagina do canal) ou null.
+function parseYouTubeInput(value) {
+  const input = String(value || '').trim().slice(0, 300);
+  if (!input) return null;
+  if (YT_CHANNEL_RE.test(input)) return { channelId: input };
+
+  if (/^(https?:\/\/)?((www|m)\.)?(youtube\.com|youtu\.be)\//i.test(input)) {
+    let url;
+    let parts;
+    try {
+      url = new URL(/^https?:/i.test(input) ? input : `https://${input}`);
+      parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    } catch (err) {
+      return null;
+    }
+    const [first = '', second = ''] = parts;
+    const video = (id) => (YT_VIDEO_RE.test(id || '') ? { liveId: id } : null);
+    if (url.hostname.toLowerCase().endsWith('youtu.be')) return video(first);
+    if (first === 'watch') return video(url.searchParams.get('v'));
+    if (first === 'live' || first === 'shorts') return video(second);
+    if (first === 'channel') return YT_CHANNEL_RE.test(second) ? { channelId: second } : null;
+    if (first === 'c' || first === 'user') {
+      return YT_HANDLE_RE.test(second) ? { path: `${first}/${encodeURIComponent(second)}` } : null;
+    }
+    const handle = first.replace(/^@/, '');
+    return first.startsWith('@') && YT_HANDLE_RE.test(handle) ? { path: `@${encodeURIComponent(handle)}` } : null;
+  }
+
+  // Sem "@", 11 caracteres sao tratados como ID de video.
+  if (YT_VIDEO_RE.test(input)) return { liveId: input };
+  const handle = input.replace(/^@+/, '');
+  return YT_HANDLE_RE.test(handle) ? { path: `@${encodeURIComponent(handle)}` } : null;
+}
+
+// Devolve { type, id, label } ou null. Para @handle, le o channelId no HTML publico do canal.
+async function resolveYouTube(value) {
+  const parsed = parseYouTubeInput(value);
+  if (!parsed) return null;
+  const label = String(value).trim().slice(0, 100);
+  if (parsed.liveId) return { type: 'liveId', id: parsed.liveId, label };
+  if (parsed.channelId) return { type: 'channelId', id: parsed.channelId, label };
+
+  const page = await fetch(`https://www.youtube.com/${parsed.path}`, {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      Accept: 'text/html',
+      Cookie: 'SOCS=CAI', // evita a tela de consentimento em alguns paises
+    },
+    signal: AbortSignal.timeout(LIVEPIX_TIMEOUT_MS),
+  });
+  if (!page.ok) return null;
+  const html = await page.text();
+  const m =
+    /<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/.exec(html) ||
+    /"externalId":"(UC[A-Za-z0-9_-]{22})"/.exec(html);
+  return m ? { type: 'channelId', id: m[1], label } : null;
+}
+
+function youtubeText(chatItem) {
+  const parts = Array.isArray(chatItem.message) ? chatItem.message : [];
+  return parts
+    .map((part) => (part && (part.text || part.emojiText)) || '')
+    .join('')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u2060\uFEFF]/g, '')
+    .trim();
+}
+
+// "R$ 1.000,00", "R$10.00", "US$5.00", "¥500" -> { value, isBrl }
+function parseSuperChatAmount(amount) {
+  const text = String(amount || '').replace(/\s+/g, '');
+  const digits = (/\d[\d.,]*/.exec(text) || [''])[0].replace(/[.,]+$/, '');
+  const decimals = /[.,](\d{1,2})$/.exec(digits);
+  const integer = (decimals ? digits.slice(0, decimals.index) : digits).replace(/[.,]/g, '');
+  const value = integer ? Number(`${integer}.${decimals ? decimals[1] : '0'}`) : NaN;
+  return { value, isBrl: /^(R\$|BRL)/i.test(text) };
+}
+
+function addSupremo(room, nick, points) {
+  const key = nick.toLowerCase();
+  const entry = room.supremo.get(key) || { nick, count: 0 };
+  entry.count += points;
+  room.supremo.set(key, entry);
+}
+
+// So aceita comando explicito (!Nick, .Nick, /Nick, nick Nick) ou @Nick.
+function explicitNick(text) {
+  return parseNickCommand(text).nick || (/(?:^|\s)@([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/.exec(text) || [])[1] || null;
+}
+
+function onSuperChat(room, user, viewerId, text, amount) {
+  const { value, isBrl } = parseSuperChatAmount(amount);
+  if (!Number.isFinite(value) || value <= 0) {
+    log(`[sala ${room.code}] Super Chat sem valor legivel: ${JSON.stringify(amount)}`);
+    return;
+  }
+  // Outras moedas nao sao comparaveis com reais (ex.: 500 ienes): valem o nivel minimo (R$ 1).
+  const reais = isBrl ? value : 1;
+  const tier = PIX_TIERS.find(([min]) => reais >= min);
+  const points = Math.max(10, Math.round(reais * 10));
+  // Ordem: comando na mensagem, nick ja cadastrado, primeira palavra valida (como no LivePix).
+  const nick = explicitNick(text) || user.robloxNick || extractNick(text);
+  log(`[sala ${room.code}] Super Chat ${amount} | nick: ${nick || '(ainda sem nick)'}`);
+
+  if (!nick) {
+    // Guarda o credito; sai quando a pessoa mandar !SeuNick.
+    if (tier && user.pendingVip.length < MAX_PENDING_VIP) user.pendingVip.push(tier[1]);
+    user.ytPendingPoints = (user.ytPendingPoints || 0) + points;
+    user.hasVip = true;
+    return;
+  }
+  user.robloxNick = nick;
+  room.userNicks.set(viewerId.toLowerCase(), nick);
+  addSupremo(room, nick, points);
+  if (tier) {
+    pushEvent(room, nick, tier[1]);
+    user.hasVip = true;
+    user.lastEntryAt = Date.now();
+  } else {
+    log(`[sala ${room.code}] Super Chat abaixo de R$ 1,00: so conta no ranking`);
+  }
+}
+
+function onYouTubeChat(room, chatItem) {
+  const author = (chatItem && chatItem.author) || {};
+  if (!author.channelId) return;
+  // Identidade pelo channelId: o nome e livre e poderia imitar o criador.
+  const viewerId = `yt:${author.channelId}`;
+  const text = youtubeText(chatItem);
+  const data = { comment: text, user: { displayId: viewerId, nickname: author.name } };
+  console.log(`[chat yt] ${author.name} (${author.channelId}): ${JSON.stringify(text)}`);
+
+  const user = getUser(room, viewerId);
+  if (!user) return;
+
+  if (chatItem.superchat) {
+    countVote(room, viewerId, text);
+    room.stats.chats += 1;
+    onSuperChat(room, user, viewerId, text, chatItem.superchat.amount);
+    return; // nao passa por onChat para nao gerar tambem uma entrada Comum
+  }
+
+  // isMembership marca qualquer mensagem de membro (selo), entao o VIP sai uma vez por live.
+  // Exige comando explicito: o texto automatico de boas-vindas nao pode virar nick.
+  const nick = chatItem.isMembership === true && !user.ytMemberVip ? parseNickCommand(text).nick : null;
+  if (nick) {
+    user.ytMemberVip = true;
+    user.pendingVip.push('VIP'); // ESTRELA; onChat entrega junto com o nick
+    user.hasVip = true;
+    // Ja na fila com o mesmo nick: onChat ignoraria, entao entrega aqui.
+    if (user.robloxNick && user.robloxNick.toLowerCase() === nick.toLowerCase()) settleUser(room, user);
+  }
+
+  if (chatItem.isOwner) user.lastCommonAt = 0; // dono do canal sem cooldown
+  onChat(room, data); // tambem conta o voto (countVote)
+
+  // Credito pendente de quem ja esta na fila e pontos guardados de Super Chat sem nick.
+  if (user.robloxNick) {
+    if (user.pendingVip.length > 0) settleUser(room, user);
+    if (user.ytPendingPoints) {
+      addSupremo(room, user.robloxNick, user.ytPendingPoints);
+      user.ytPendingPoints = 0;
+    }
+  }
+}
+
+// Devolve { ok: true } ou { ok: false, error }. Nunca lanca excecao.
+async function connectYouTube(room) {
+  const target = room.yt;
+  if (!target) return { ok: false, error: 'sem canal do YouTube' };
+  room.connecting = true;
+  room.connGen += 1;
+  const gen = room.connGen;
+  const current = () => !room.closed && room.connGen === gen;
+  const since = Date.now() - YT_HISTORY_MARGIN_MS;
+  let lastError = '';
+  let errors = 0;
+  let lastErrorAt = 0;
+  let timer = null;
+  let liveChat = null;
+  room.stats = { frames: 0, messages: 0, chats: 0 };
+
+  try {
+    liveChat = new LiveChat(target.type === 'liveId' ? { liveId: target.id } : { channelId: target.id });
+    liveChat.on('error', (err) => {
+      lastError = err && err.message ? err.message : String(err);
+      if (!current() || room.conn !== liveChat) return;
+      const now = Date.now();
+      errors = now - lastErrorAt < 10 * 1000 ? errors + 1 : 1;
+      lastErrorAt = now;
+      if (errors === 1) log(`[sala ${room.code}] erro YouTube ${target.label}: ${lastError}`);
+      if (errors >= YT_MAX_ERRORS) {
+        log(`[sala ${room.code}] live do YouTube ${target.label} encerrada ou indisponivel`);
+        dropConnection(room);
+      }
+    });
+    liveChat.on('chat', (chatItem) => {
+      if (!current()) return;
+      try {
+        room.stats.frames += 1;
+        room.stats.messages += 1;
+        // A biblioteca pode repetir mensagens e reenvia o historico recente ao conectar.
+        if (chatItem.timestamp && chatItem.timestamp.getTime() < since) return;
+        if (room.ytSeen.has(chatItem.id)) return;
+        room.ytSeen.add(chatItem.id);
+        if (room.ytSeen.size > YT_MAX_SEEN) room.ytSeen.delete(room.ytSeen.values().next().value);
+        onYouTubeChat(room, chatItem);
+      } catch (err) {
+        log(`[sala ${room.code}] erro ao processar chat do YouTube:`, err && err.message ? err.message : err);
+      }
+    });
+
+    const starting = liveChat.start();
+    const chat = liveChat;
+    // Se o start terminar depois do tempo limite ou de um /disconnect, para o chat.
+    let abandoned = false;
+    starting.then((ok) => { if (ok && (abandoned || !current())) stopYouTube(chat); }).catch(() => {});
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        abandoned = true;
+        reject(new Error('tempo esgotado ao conectar'));
+      }, CONNECT_TIMEOUT_MS);
+    });
+    if (!(await Promise.race([starting, timeout]))) throw new Error(lastError || 'live nao encontrada');
+    if (!current()) {
+      stopYouTube(liveChat);
+      return { ok: false, error: 'conexao substituida' };
+    }
+    room.conn = liveChat;
+    log(`[sala ${room.code}] conectado na live do YouTube ${target.label}`);
+    return { ok: true };
+  } catch (err) {
+    if (liveChat) stopYouTube(liveChat);
+    const message = err && err.message ? err.message : String(err);
+    if (current()) log(`[sala ${room.code}] nao conectou no YouTube ${target.label}: ${message}`);
+    return { ok: false, error: message };
+  } finally {
+    clearTimeout(timer);
+    if (room.connGen === gen) room.connecting = false;
+  }
+}
+
 function ensureConnection(room) {
   if (room.closed || room.conn || room.connecting || !room.tiktok) return;
   if (room.mode === 'direct') return; // sala ligada por /connect: so o Roblox reconecta
@@ -780,6 +1056,9 @@ function switchTiktok(room, handle) {
   room.nextRetryAt = 0;
   room.retryDelay = RETRY_MIN_MS;
   room.tiktok = handle;
+  room.platform = 'tiktok';
+  room.yt = null;
+  room.ytSeen = new Set();
   log(`[sala ${room.code}] streamer definido: @${handle}`);
 }
 
@@ -804,12 +1083,18 @@ function handlePoll(req, res) {
     return res.status(200).json({ ok: false, error: kickInfo.reason, reason: kickInfo.reason, kicked: true, ...slotCounts() });
   }
 
+  // Sala do YouTube so existe via /connect: o poll nunca cria uma conexao TikTok no lugar dela.
+  if (body.platform === 'youtube' && !rooms.has(code) && !replaced.has(code)) {
+    return fail(res, 'sala nao conectada: chame /connect');
+  }
+
   let handle = String(body.tiktok || '').trim().replace(/^@+/, '');
   // Sala ligada por /connect: o @ vem da sala (o campo "tiktok" do poll e opcional).
   const known = rooms.get(code);
   if (known && known.tiktok && (known.mode === 'direct' || !handle)) handle = known.tiktok;
   if (!handle && !replaced.has(code)) return fail(res, 'sala nao conectada: chame /connect');
-  if (handle && !TIKTOK_RE.test(handle)) return fail(res, 'tiktok invalido');
+  const isYouTube = Boolean(known && known.platform === 'youtube' && handle === known.tiktok);
+  if (handle && !isYouTube && !TIKTOK_RE.test(handle)) return fail(res, 'tiktok invalido');
 
   const readGoal = (value, fallback) => {
     const n = Math.floor(Number(value));
@@ -824,7 +1109,7 @@ function handlePoll(req, res) {
 
   // Uma sala ja substituida que continua consultando nao pode derrubar a nova.
   const old = replaced.get(code);
-  if (old && (!handle || old.handle === key)) {
+  if (old && (!handle || old.handle === key || old.handle.startsWith('yt:'))) {
     old.lastPoll = Date.now();
     return fail(res, 'sala substituida por outra mais nova');
   }
@@ -917,7 +1202,8 @@ function handlePoll(req, res) {
     topPresentes: topGifts,
     votes: tallyVotes(room),
     tiktokConnected: Boolean(room.conn),
-    tiktokUser: room.tiktok || null,
+    tiktokUser: room.platform === 'youtube' && room.yt ? room.yt.label : room.tiktok || null,
+    platform: room.platform,
   });
 }
 
@@ -1141,8 +1427,20 @@ async function handleConnect(req, res) {
     const code = String(body.roomCode || '').trim().toUpperCase();
     if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
 
-    const cleanUser = cleanTiktokUser(body.tiktokUser);
-    if (!TIKTOK_RE.test(cleanUser)) return fail(res, 'tiktokUser invalido');
+    const platform = String(body.platform || 'tiktok').trim().toLowerCase();
+    if (platform !== 'tiktok' && platform !== 'youtube') return fail(res, 'platform invalida');
+
+    let yt = null;
+    let cleanUser;
+    if (platform === 'youtube') {
+      // Resolve antes da trava de vagas: um canal invalido nao derruba a sala de ninguem.
+      yt = await resolveYouTube(body.youtubeInput || body.tiktokUser);
+      if (!yt) return fail(res, OFFLINE_MSG);
+      cleanUser = `yt:${yt.id}`;
+    } else {
+      cleanUser = cleanTiktokUser(body.tiktokUser);
+      if (!TIKTOK_RE.test(cleanUser)) return fail(res, 'tiktokUser invalido');
+    }
     const key = cleanUser.toLowerCase();
 
     if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
@@ -1169,11 +1467,26 @@ async function handleConnect(req, res) {
       room.tiktok = cleanUser; // mesmo streamer: so troca a conexao, mantem o ranking
       dropConnection(room);
     }
+    room.platform = platform;
+    room.yt = yt;
     setLivepixCredentials(room, body, isOwner);
     room.nextRetryAt = 0;
 
     const result = await connectRoom(room);
     if (!result.ok) return res.status(200).json({ ok: false, error: OFFLINE_MSG, ...slotCounts() });
+    if (yt) {
+      return res.status(200).json({
+        ok: true,
+        ...slotCounts(),
+        platform,
+        connected: true,
+        username: yt.label,
+        nickname: yt.label,
+        isLive: true,
+        tiktokUser: yt.label,
+        tiktokConnected: true,
+      });
+    }
     const state = room.conn && room.conn.state;
     return res.status(200).json({
       ok: true,
