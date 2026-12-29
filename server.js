@@ -68,7 +68,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const { TikTokLiveConnection, SignConfig } = require('tiktok-live-connector');
-const { LiveChat } = require('youtube-chat-next');
+const { EventEmitter } = require('events');
 
 // ============ CONFIGURACAO ============
 const PORT = Number(process.env.PORT) || 3000;
@@ -988,6 +988,193 @@ async function resolveYouTube(value) {
   return id ? { type: 'channelId', id, label } : null;
 }
 
+// ============ CONECTOR DO YOUTUBE (InnerTube direto) ============
+const YT_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept-Language': 'pt-BR,pt;q=0.9',
+  Cookie: 'CONSENT=YES+cb; SOCS=CAI',
+};
+const YT_CHAT_URL = 'https://www.youtube.com/youtubei/v1/live_chat/get_live_chat';
+const YT_CLIENT_VERSION = '2.20241201.00.00';
+const YT_POLL_MS = 2500;
+const YT_REQUEST_TIMEOUT_MS = 8 * 1000;
+const YT_MAX_POLL_FAILURES = 10; // falhas seguidas ate desistir do chat
+
+// Resumo da pagina para diagnosticar consentimento, login ou bloqueio nos logs.
+function describeYouTubePage(html, finalUrl) {
+  const title = ((/<title>([\s\S]*?)<\/title>/.exec(html) || [])[1] || '(sem titulo)').trim().slice(0, 120);
+  let hint = '';
+  if (/consent\.youtube\.com/.test(finalUrl)) hint = ' | tela de CONSENTIMENTO';
+  else if (/google\.com\/sorry/.test(finalUrl) || /unusual traffic|g-recaptcha/i.test(html)) hint = ' | BLOQUEIO/captcha';
+  else if (/accounts\.google\.com/.test(finalUrl) || /"status":"LOGIN_REQUIRED"/.test(html)) hint = ' | YouTube exige LOGIN (anti-robo)';
+  return `titulo="${title}" | ${html.length} bytes | url=${finalUrl.slice(0, 120)}${hint}`;
+}
+
+async function getYouTubeHtml(url, signal) {
+  const res = await fetch(url, {
+    headers: { ...YT_HEADERS, Accept: 'text/html' },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(YT_REQUEST_TIMEOUT_MS)]),
+  });
+  const html = await res.text();
+  const finalUrl = res.url || url;
+  if (!res.ok) {
+    log(`[youtube] HTTP ${res.status} em ${url}: ${describeYouTubePage(html, finalUrl)}`);
+    throw new Error(`YouTube respondeu HTTP ${res.status}`);
+  }
+  return { html, finalUrl };
+}
+
+// videoId da live ativa do canal.
+async function findLiveVideoId(channelId, signal) {
+  const { html, finalUrl } = await getYouTubeHtml(`https://www.youtube.com/channel/${channelId}/live`, signal);
+  const canonical = /<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})"/.exec(html);
+  if (canonical) return canonical[1];
+  // Sem canonical, um "videoId" qualquer pode ser um video antigo: so vale se a pagina indicar live agora.
+  const loose = /"isLiveNow":true/.test(html) && /"videoId":"([A-Za-z0-9_-]{11})"/.exec(html);
+  if (loose) return loose[1];
+  log(`[youtube] sem live ativa em /channel/${channelId}/live: ${describeYouTubePage(html, finalUrl)}`);
+  throw new Error('Live não encontrada no canal');
+}
+
+// API key e primeiro token do chat, lidos da pagina do video.
+async function readLiveChatPage(liveId, signal) {
+  const { html, finalUrl } = await getYouTubeHtml(`https://www.youtube.com/watch?v=${liveId}`, signal);
+  const apiKey = (/"INNERTUBE_API_KEY":"([^"]+)"/.exec(html) || [])[1];
+  // So o token do chat: a pagina tem outros "continuation" (comentarios, recomendados).
+  const continuation = (/"liveChatRenderer":\{[\s\S]*?"continuation":"([^"]+)"/.exec(html) ||
+    /"reloadContinuationData":\{"continuation":"([^"]+)"/.exec(html.slice(Math.max(html.indexOf('"liveChatRenderer"'), 0))) ||
+    [])[1];
+  if (!apiKey || !continuation || /"isReplay":true/.test(html)) {
+    const reason = /"isReplay":true/.test(html)
+      ? 'a live ja terminou'
+      : !apiKey ? 'INNERTUBE_API_KEY nao encontrada' : 'token do chat nao encontrado (live offline ou chat desativado)';
+    log(`[youtube] video ${liveId}: ${reason}: ${describeYouTubePage(html, finalUrl)}`);
+    throw new Error(reason);
+  }
+  return { apiKey, continuation };
+}
+
+// Converte uma acao do InnerTube para o formato que onYouTubeChat espera (ou null).
+function toChatItem(action) {
+  const item = (action && action.addChatItemAction && action.addChatItemAction.item) || {};
+  const text = item.liveChatTextMessageRenderer;
+  const paid = item.liveChatPaidMessageRenderer;
+  const sticker = item.liveChatPaidStickerRenderer;
+  const member = item.liveChatMembershipItemRenderer;
+  const r = text || paid || sticker || member;
+  if (!r) return null;
+
+  const runs = (r.message || r.headerSubtext || {}).runs || [];
+  const badges = (r.authorBadges || []).map((b) => b.liveChatAuthorBadgeRenderer || {});
+  const chatItem = {
+    id: r.id,
+    author: {
+      name: (r.authorName && r.authorName.simpleText) || '',
+      channelId: r.authorExternalChannelId,
+    },
+    message: runs.map((run) => {
+      if (!run.emoji) return { text: run.text || '' };
+      const e = run.emoji;
+      return { emojiText: e.isCustomEmoji ? (e.shortcuts && e.shortcuts[0]) || '' : e.emojiId || '' };
+    }),
+    // Selo de membro tem imagem propria (customThumbnail).
+    isMembership: Boolean(member) || badges.some((b) => b.customThumbnail),
+    isOwner: badges.some((b) => b.icon && b.icon.iconType === 'OWNER'),
+    timestamp: new Date(Number(r.timestampUsec) / 1000),
+  };
+  if (paid || sticker) {
+    chatItem.superchat = { amount: (r.purchaseAmountText && r.purchaseAmountText.simpleText) || '' };
+  }
+  return chatItem;
+}
+
+// Mesma interface usada pelo servidor: start(), stop(), eventos 'chat', 'error' e 'end'.
+class LiveChat extends EventEmitter {
+  constructor(target) {
+    super();
+    this.target = target; // { liveId } ou { channelId }
+    this.abort = new AbortController();
+    this.timer = null;
+    this.failures = 0;
+  }
+
+  get stopped() {
+    return this.abort.signal.aborted;
+  }
+
+  async start() {
+    try {
+      const { signal } = this.abort;
+      const liveId = this.target.liveId || (await findLiveVideoId(this.target.channelId, signal));
+      const { apiKey, continuation } = await readLiveChatPage(liveId, signal);
+      if (this.stopped) return false;
+      this.apiKey = apiKey;
+      this.continuation = continuation;
+      this.schedule(0);
+      return true;
+    } catch (err) {
+      if (!this.stopped) this.emit('error', err);
+      return false;
+    }
+  }
+
+  stop() {
+    clearTimeout(this.timer);
+    this.timer = null;
+    this.abort.abort(); // cancela tambem o pedido em andamento
+  }
+
+  // O proximo pedido so e agendado depois que o anterior termina (sem sobreposicao).
+  schedule(ms) {
+    if (!this.stopped) this.timer = setTimeout(() => this.poll(), ms);
+  }
+
+  end(reason) {
+    if (this.stopped) return;
+    this.emit('end', reason);
+    this.stop();
+  }
+
+  async poll() {
+    try {
+      const res = await fetch(`${YT_CHAT_URL}?key=${encodeURIComponent(this.apiKey)}`, {
+        method: 'POST',
+        headers: { ...YT_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: YT_CLIENT_VERSION } },
+          continuation: this.continuation,
+        }),
+        signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(YT_REQUEST_TIMEOUT_MS)]),
+      });
+      if (!res.ok) throw new Error(`get_live_chat respondeu HTTP ${res.status}`);
+      const json = await res.json();
+      if (this.stopped) return;
+
+      const chat = json && json.continuationContents && json.continuationContents.liveChatContinuation;
+      if (!chat) return this.end('live encerrada (resposta sem chat)');
+      this.failures = 0;
+
+      for (const action of chat.actions || []) {
+        if (this.stopped) return;
+        const chatItem = toChatItem(action);
+        if (chatItem) this.emit('chat', chatItem);
+      }
+
+      const next = (chat.continuations || [])[0] || {};
+      const data = next.invalidationContinuationData || next.timedContinuationData || next.reloadContinuationData;
+      if (!data || !data.continuation) return this.end('live encerrada (sem continuation)');
+      this.continuation = data.continuation;
+    } catch (err) {
+      if (this.stopped) return;
+      this.failures += 1;
+      this.emit('error', err);
+      if (this.failures >= YT_MAX_POLL_FAILURES) return this.end(`${this.failures} falhas seguidas: ${err.message}`);
+    }
+    this.schedule(YT_POLL_MS);
+  }
+}
+
 function youtubeText(chatItem) {
   const parts = Array.isArray(chatItem.message) ? chatItem.message : [];
   return parts
@@ -1130,7 +1317,7 @@ async function connectYouTube(room, extra = false) {
         else dropConnection(room);
       }
     });
-    // A youtube-chat-next encerra sozinha (fim da live ou 5 erros seguidos) e avisa por 'end'.
+    // O conector encerra sozinho (fim da live ou falhas seguidas) e avisa por 'end'.
     liveChat.on('end', (reason) => {
       if (!current() || room[connKey] !== liveChat) return;
       log(`[sala ${room.code}] chat do YouTube ${target.label} encerrado: ${reason || 'sem motivo informado'}`);
@@ -1142,7 +1329,7 @@ async function connectYouTube(room, extra = false) {
       try {
         room.stats.frames += 1;
         room.stats.messages += 1;
-        // A biblioteca pode repetir mensagens e reenvia o historico recente ao conectar.
+        // O YouTube pode repetir mensagens e reenvia o historico recente ao conectar.
         if (chatItem.timestamp && chatItem.timestamp.getTime() < since) return;
         if (room.ytSeen.has(chatItem.id)) return;
         room.ytSeen.add(chatItem.id);
