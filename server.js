@@ -196,6 +196,12 @@ function createRoom(code) {
     platform: 'tiktok',
     yt: null, // { type: 'channelId' | 'liveId', id, label }
     ytSeen: new Set(), // IDs de mensagens do YouTube ja processadas
+    userId: '', // UserId do Roblox de quem ligou
+    dual: false, // so o dono: TikTok (conn) + YouTube (ytConn) juntos
+    ytConn: null,
+    ytConnecting: false,
+    ytGen: 0,
+    ytRetryAt: 0,
     goals: {
       low: DEFAULT_GOAL,
       mid: DEFAULT_GOAL_MID,
@@ -257,12 +263,25 @@ function closeRoom(room, reason) {
   safeDisconnect(room.conn);
   room.conn = null;
   room.connecting = false;
+  dropExtraYouTube(room);
   rooms.delete(room.code);
   log(`[sala ${room.code}] encerrada (${reason}). Salas ativas: ${rooms.size}`);
 }
 
 // Libera so a conexao com o TikTok (a sala e o ranking continuam).
+function dropExtraYouTube(room) {
+  room.ytGen += 1;
+  safeDisconnect(room.ytConn);
+  room.ytConn = null;
+  room.ytConnecting = false;
+}
+
 function dropConnection(room) {
+  dropExtraYouTube(room);
+  dropPrimary(room);
+}
+
+function dropPrimary(room) {
   clearFollow(room);
   room.connGen += 1; // invalida qualquer conexao em andamento
   safeDisconnect(room.conn);
@@ -730,7 +749,7 @@ async function connectRoom(room) {
   conn.on('streamEnd', () => {
     if (!current()) return;
     log(`[sala ${room.code}] live de @${handle} terminou`);
-    dropConnection(room); // marca offline e libera a conexao
+    dropPrimary(room); // marca offline e libera a conexao (o YouTube extra continua)
     if (room.mode !== 'direct') room.nextRetryAt = Date.now() + RETRY_MAX_MS;
   });
   conn.on('error', (err) => {
@@ -958,33 +977,37 @@ function onYouTubeChat(room, chatItem) {
 }
 
 // Devolve { ok: true } ou { ok: false, error }. Nunca lanca excecao.
-async function connectYouTube(room) {
+async function connectYouTube(room, extra = false) {
+  const connKey = extra ? 'ytConn' : 'conn';
+  const genKey = extra ? 'ytGen' : 'connGen';
+  const busyKey = extra ? 'ytConnecting' : 'connecting';
   const target = room.yt;
   if (!target) return { ok: false, error: 'sem canal do YouTube' };
-  room.connecting = true;
-  room.connGen += 1;
-  const gen = room.connGen;
-  const current = () => !room.closed && room.connGen === gen;
+  room[busyKey] = true;
+  room[genKey] += 1;
+  const gen = room[genKey];
+  const current = () => !room.closed && room[genKey] === gen;
   const since = Date.now() - YT_HISTORY_MARGIN_MS;
   let lastError = '';
   let errors = 0;
   let lastErrorAt = 0;
   let timer = null;
   let liveChat = null;
-  room.stats = { frames: 0, messages: 0, chats: 0 };
+  if (!extra) room.stats = { frames: 0, messages: 0, chats: 0 };
 
   try {
     liveChat = new LiveChat(target.type === 'liveId' ? { liveId: target.id } : { channelId: target.id });
     liveChat.on('error', (err) => {
       lastError = err && err.message ? err.message : String(err);
-      if (!current() || room.conn !== liveChat) return;
+      if (!current() || room[connKey] !== liveChat) return;
       const now = Date.now();
       errors = now - lastErrorAt < 10 * 1000 ? errors + 1 : 1;
       lastErrorAt = now;
       if (errors === 1) log(`[sala ${room.code}] erro YouTube ${target.label}: ${lastError}`);
       if (errors >= YT_MAX_ERRORS) {
         log(`[sala ${room.code}] live do YouTube ${target.label} encerrada ou indisponivel`);
-        dropConnection(room);
+        if (extra) dropExtraYouTube(room);
+        else dropConnection(room);
       }
     });
     liveChat.on('chat', (chatItem) => {
@@ -1019,7 +1042,7 @@ async function connectYouTube(room) {
       stopYouTube(liveChat);
       return { ok: false, error: 'conexao substituida' };
     }
-    room.conn = liveChat;
+    room[connKey] = liveChat;
     log(`[sala ${room.code}] conectado na live do YouTube ${target.label}`);
     return { ok: true };
   } catch (err) {
@@ -1029,11 +1052,24 @@ async function connectYouTube(room) {
     return { ok: false, error: message };
   } finally {
     clearTimeout(timer);
-    if (room.connGen === gen) room.connecting = false;
+    if (room[genKey] === gen) room[busyKey] = false;
   }
 }
 
 function ensureConnection(room) {
+  // Sala dupla (dono): o servidor religa sozinho o lado que cair.
+  if (room.dual && !room.closed) {
+    const now = Date.now();
+    if (!room.conn && !room.connecting && now >= room.nextRetryAt) {
+      room.nextRetryAt = now + RETRY_MAX_MS;
+      connectRoom(room);
+    }
+    if (!room.ytConn && !room.ytConnecting && now >= room.ytRetryAt) {
+      room.ytRetryAt = now + RETRY_MAX_MS;
+      connectYouTube(room, true);
+    }
+    return;
+  }
   if (room.closed || room.conn || room.connecting || !room.tiktok) return;
   if (room.mode === 'direct') return; // sala ligada por /connect: so o Roblox reconecta
   if (Date.now() < room.nextRetryAt) return;
@@ -1041,6 +1077,7 @@ function ensureConnection(room) {
 }
 
 function switchTiktok(room, handle) {
+  dropExtraYouTube(room);
   // Troca de @: derruba a conexao antiga e zera o estado ligado ao streamer anterior.
   room.connGen += 1;
   safeDisconnect(room.conn);
@@ -1202,7 +1239,8 @@ function handlePoll(req, res) {
     topSupremo: topGifts,
     topPresentes: topGifts,
     votes: tallyVotes(room),
-    tiktokConnected: Boolean(room.conn),
+    tiktokConnected: Boolean(room.conn || room.ytConn),
+    dual: room.dual,
     tiktokUser: room.platform === 'youtube' && room.yt ? room.yt.label : room.tiktok || null,
     platform: room.platform,
   });
@@ -1452,6 +1490,19 @@ async function handleConnect(req, res) {
     const gate = admitRoom(code, key, isOwner, isPriorityVip);
     if (!gate.ok) return res.status(200).json(gate.body);
 
+    // Quem nao e o dono so pode ter uma live: a sala anterior da mesma conta Roblox e encerrada.
+    const userId = String(body.userId || '').slice(0, 20);
+    if (userId && !isOwner) {
+      for (const other of Array.from(rooms.values())) {
+        if (other.code === code || other.userId !== userId || !other.tiktok) continue;
+        replaced.set(other.code, { handle: other.tiktok.toLowerCase(), lastPoll: Date.now() });
+        closeRoom(other, `mesma conta Roblox abriu a sala ${code}`);
+      }
+    }
+
+    // TikTok + YouTube juntos: exclusivo do dono.
+    const extraYt = isOwner && platform === 'tiktok' && body.alsoYoutube ? await resolveYouTube(body.alsoYoutube).catch(() => null) : null;
+
     // Outra sala no mesmo @ e encerrada (evita conexao duplicada).
     replaceRooms(code, key);
     const room = getRoom(code, true);
@@ -1469,11 +1520,18 @@ async function handleConnect(req, res) {
       dropConnection(room);
     }
     room.platform = platform;
-    room.yt = yt;
+    room.yt = yt || extraYt;
+    room.userId = userId;
+    room.dual = Boolean(extraYt);
     setLivepixCredentials(room, body, isOwner);
     room.nextRetryAt = 0;
 
-    const result = await connectRoom(room);
+    let result = await connectRoom(room);
+    if (room.dual) {
+      const second = await connectYouTube(room, true);
+      room.nextRetryAt = room.ytRetryAt = Date.now() + RETRY_MAX_MS;
+      if (second.ok) result = second; // basta um lado entrar; o outro e religado depois
+    }
     if (!result.ok) return res.status(200).json({ ok: false, error: OFFLINE_MSG, ...slotCounts() });
     if (yt) {
       return res.status(200).json({
@@ -1668,7 +1726,7 @@ sweeper.unref();
 const connSweeper = setInterval(() => {
   const now = Date.now();
   for (const room of Array.from(rooms.values())) {
-    if ((room.conn || room.connecting) && now - room.lastPoll > CONN_IDLE_MS) {
+    if ((room.conn || room.connecting || room.ytConn) && now - room.lastPoll > CONN_IDLE_MS) {
       dropConnection(room);
       log(`[sala ${room.code}] conexao TikTok liberada (sem polling ha mais de 2 minutos)`);
     }
