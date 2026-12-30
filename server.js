@@ -230,6 +230,8 @@ function createRoom(code) {
     votingActive: false,
     allowNoPrefix: false, // o Roblox liga pelo /poll: nick sem comando
     votes: new Map(), // usuario do TikTok -> 'approve' | 'reject'
+    raffleActive: false, // Sorteio do Chat aberto (o Roblox liga pelo /poll)
+    raffleEntries: new Map(), // viewerId -> { viewerId, displayName, robloxNick }
     supremo: new Map(), // nick em minusculas -> { nick, count }
     userNicks: new Map(), // @ do TikTok (minusculo) -> nick do Roblox
     lastPoll: Date.now(),
@@ -472,7 +474,7 @@ function settleUser(room, user) {
 function isWaiting(room, user) {
   const nick = user.robloxNick.toLowerCase();
   // Evento que o Roblox ainda nao confirmou.
-  if (room.events.some((ev) => ev.type !== 'grant_influencer' && ev.nick.toLowerCase() === nick)) return true;
+  if (room.events.some((ev) => ev.type !== 'grant_influencer' && ev.type !== 'raffle_entry' && ev.nick.toLowerCase() === nick)) return true;
   // Com a fila informada pelo Roblox, ela decide.
   if (room.queue) return room.queue.has(nick);
   // Sem a fila, considera esperando por 2 minutos depois da entrada.
@@ -578,6 +580,40 @@ function parseBareNick(text) {
   return word;
 }
 
+// ============ SORTEIO DO CHAT ============
+// "!eu", ".eu", "/eu" ou "participar" no inicio da mensagem (conferido sem acentos e em minusculas).
+const RAFFLE_CMD_RE = /^(?:[!./]eu|participar)(?![a-z0-9_])/;
+// Palavras que podem vir depois do comando e nao sao nick.
+const RAFFLE_IGNORE = new Set(['quero', 'sorteio', 'tambem', 'por', 'favor', 'pfv', 'pls']);
+
+// Devolve true se a mensagem era um pedido de inscricao com o sorteio aberto.
+function tryRaffleEntry(room, data, text) {
+  if (!room.raffleActive) return false;
+  const command = String(text || '').trim().normalize('NFC');
+  const plain = command.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  if (!RAFFLE_CMD_RE.test(plain)) return false;
+
+  const viewerId = String(senderId(data) || '');
+  if (!viewerId || room.raffleEntries.has(viewerId)) return true; // uma inscricao por rodada
+  const user = getUser(room, viewerId);
+  if (!user) return true;
+
+  // So a palavra logo depois do comando pode ser o nick.
+  const word = command
+    .replace(/^[!./]?\p{L}+[\s:,;.!?@-]*/u, '')
+    .split(/\s+/)[0]
+    .replace(/[.,;:!?]+$/, '');
+  const typed = ROBLOX_NICK_RE.test(word) && !NO_PREFIX_IGNORE.has(word.toLowerCase())
+    && !RAFFLE_IGNORE.has(word.toLowerCase()) ? word : '';
+  const robloxNick = typed || user.robloxNick || '';
+  const displayName = String((data.user && data.user.nickname) || user.displayName || viewerId).slice(0, 60);
+
+  const entry = { viewerId, displayName, robloxNick };
+  room.raffleEntries.set(viewerId, entry);
+  pushEvent(room, robloxNick, 'raffle_entry', entry);
+  return true;
+}
+
 // ============ TIKTOK ============
 // O @ de quem enviou (na versao 2.x vem em data.user.displayId).
 function senderId(data) {
@@ -600,12 +636,14 @@ function onChat(room, data) {
     console.log(`[chat] @${senderId(data)}: ${JSON.stringify(text)}`);
   }
 
+  if (tryRaffleEntry(room, data, text)) return; // inscricao no sorteio nao mexe na fila
+
   const command = text.trim();
   const isCreator = String(senderId(data) || '').toLowerCase() === CREATOR_ID;
 
   // Comandos remotos do criador. De qualquer outra pessoa sao ignorados (nao viram nick).
   const plain = command.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-  const simple = /^[!./](aprovar|reprovar|pular|festa|chuva|gigante|mini|anao|dancar|voar|explodir|terremoto|gravidade|sorteio|meteoro|disco|balada|cabecao|inverter)$/.exec(plain)?.[1];
+  const simple = /^[!./](aprovar|reprovar|pular|festa|chuva|gigante|mini|anao|dancar|voar|explodir|terremoto|gravidade|sorteio)$/.exec(plain)?.[1];
   const vipMatch = /^[!./]vip\s+@?([A-Za-z0-9_]{3,20})$/i.exec(command);
   // O texto do anuncio sai como foi digitado (com acentos).
   const announceMatch = /^[!./]an(?:u|ú)ncio(?:\s+(.*))?$/isu.exec(command.normalize('NFC'));
@@ -617,7 +655,6 @@ function onChat(room, data) {
         aprovar: 'approve', reprovar: 'reject', pular: 'skip', festa: 'party', chuva: 'party',
         gigante: 'giant', mini: 'mini', anao: 'mini', dancar: 'dance', voar: 'launch',
         explodir: 'launch', terremoto: 'quake', gravidade: 'gravity', sorteio: 'raffle',
-        meteoro: 'meteor', disco: 'disco', balada: 'disco', cabecao: 'bighead', inverter: 'invert',
       };
       extra = { cmd: cmds[simple] };
     } else if (vipMatch) {
@@ -629,16 +666,6 @@ function onChat(room, data) {
     }
     // nick vazio: o evento nao e uma entrada na fila.
     if (extra) pushEvent(room, '', 'creator_cmd', { ...extra, fromCreator: CREATOR_ID });
-    return;
-  }
-
-  // !clima <tipo>: exclusivo do criador. "!clima" de qualquer pessoa nunca vira nick.
-  const climaMatch = /^[!./]clima(?:\s+(.*))?$/s.exec(plain);
-  if (climaMatch) {
-    const weatherType = (climaMatch[1] || '').trim();
-    if (isCreator && /^(chuva|tempestade|noite|neve|dia|normal)$/.test(weatherType)) {
-      pushEvent(room, '', 'creator_cmd', { cmd: 'weather', weatherType, fromCreator: CREATOR_ID });
-    }
     return;
   }
 
@@ -1298,6 +1325,7 @@ function onYouTubeChat(room, chatItem) {
 
   if (chatItem.superchat) {
     countVote(room, viewerId, text);
+    tryRaffleEntry(room, data, text);
     room.stats.chats += 1;
     onSuperChat(room, user, viewerId, text, chatItem.superchat.amount);
     return; // nao passa por onChat para nao gerar tambem uma entrada Comum
@@ -1553,6 +1581,11 @@ function handlePoll(req, res) {
   room.votingActive = body.votingActive === true;
   if (!room.votingActive) room.votes.clear();
 
+  // Sorteio do Chat: cada abertura (false -> true) comeca uma rodada vazia.
+  const raffleActive = body.raffleActive === true;
+  if (raffleActive && !room.raffleActive) room.raffleEntries = new Map();
+  room.raffleActive = raffleActive;
+
   ensureConnection(room);
 
   // Cursor: ultimo seq que o Roblox confirmou ter recebido.
@@ -1589,7 +1622,6 @@ function handlePoll(req, res) {
       cmd: ev.cmd,
       target: ev.target,
       message: ev.message,
-      weatherType: ev.weatherType,
       targetRobloxNick: ev.targetRobloxNick,
       fromCreator: ev.fromCreator,
       value: ev.value,
@@ -1598,6 +1630,8 @@ function handlePoll(req, res) {
       oldNick: ev.oldNick,
       newNick: ev.newNick,
       viewerId: ev.viewerId,
+      displayName: ev.displayName,
+      robloxNick: ev.robloxNick,
       type: ev.type,
     })),
     topLike: pick(topLikes),
