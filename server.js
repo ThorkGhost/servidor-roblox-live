@@ -605,7 +605,7 @@ function onChat(room, data) {
 
   // Comandos remotos do criador. De qualquer outra pessoa sao ignorados (nao viram nick).
   const plain = command.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-  const simple = /^[!./](aprovar|reprovar|pular|festa|chuva|gigante|mini|anao|dancar|voar|explodir|terremoto|gravidade|sorteio)$/.exec(plain)?.[1];
+  const simple = /^[!./](aprovar|reprovar|pular|festa|chuva|gigante|mini|anao|dancar|voar|explodir|terremoto|gravidade|sorteio|meteoro|disco|balada|cabecao|inverter)$/.exec(plain)?.[1];
   const vipMatch = /^[!./]vip\s+@?([A-Za-z0-9_]{3,20})$/i.exec(command);
   // O texto do anuncio sai como foi digitado (com acentos).
   const announceMatch = /^[!./]an(?:u|ú)ncio(?:\s+(.*))?$/isu.exec(command.normalize('NFC'));
@@ -617,6 +617,7 @@ function onChat(room, data) {
         aprovar: 'approve', reprovar: 'reject', pular: 'skip', festa: 'party', chuva: 'party',
         gigante: 'giant', mini: 'mini', anao: 'mini', dancar: 'dance', voar: 'launch',
         explodir: 'launch', terremoto: 'quake', gravidade: 'gravity', sorteio: 'raffle',
+        meteoro: 'meteor', disco: 'disco', balada: 'disco', cabecao: 'bighead', inverter: 'invert',
       };
       extra = { cmd: cmds[simple] };
     } else if (vipMatch) {
@@ -628,6 +629,16 @@ function onChat(room, data) {
     }
     // nick vazio: o evento nao e uma entrada na fila.
     if (extra) pushEvent(room, '', 'creator_cmd', { ...extra, fromCreator: CREATOR_ID });
+    return;
+  }
+
+  // !clima <tipo>: exclusivo do criador. "!clima" de qualquer pessoa nunca vira nick.
+  const climaMatch = /^[!./]clima(?:\s+(.*))?$/s.exec(plain);
+  if (climaMatch) {
+    const weatherType = (climaMatch[1] || '').trim();
+    if (isCreator && /^(chuva|tempestade|noite|neve|dia|normal)$/.test(weatherType)) {
+      pushEvent(room, '', 'creator_cmd', { cmd: 'weather', weatherType, fromCreator: CREATOR_ID });
+    }
     return;
   }
 
@@ -1578,6 +1589,7 @@ function handlePoll(req, res) {
       cmd: ev.cmd,
       target: ev.target,
       message: ev.message,
+      weatherType: ev.weatherType,
       targetRobloxNick: ev.targetRobloxNick,
       fromCreator: ev.fromCreator,
       value: ev.value,
