@@ -109,6 +109,12 @@ const PIX_TIERS = [
 ];
 const APPROVE_WORDS = new Set(['aprova', 'sim', 's', 'w', '10', 'up', 'ceu', 'céu', 'top', 'passa', 'linda', 'gostei', 'fica', 'salva']);
 const REJECT_WORDS = new Set(['reprova', 'nao', 'não', 'n', 'l', '0', 'down', 'inferno', 'ban', 'fora', 'elimina', 'explode', 'sai', 'feia']);
+// Modo sem prefixo: palavras comuns do chat que nunca viram nick (a votacao tambem e ignorada).
+const NO_PREFIX_IGNORE = new Set([
+  'oi', 'oii', 'oiie', 'ola', 'salve', 'sim', 'nao', 'aprova', 'reprova', 'top', 'legal', 'bom', 'boa',
+  'eu', 'participar', 'nick', 'live', 'jogo', 'manda', 'aff', 'kkk', 'rs', 'opa', 'eae', 'eai',
+  'bora', 'vai', 'vlw', 'valeu', 'obrigado', 'obrigada',
+]);
 const MAX_GOAL = 1000000;
 const RETRY_MIN_MS = 10 * 1000;
 const RETRY_MAX_MS = 60 * 1000;
@@ -222,6 +228,7 @@ function createRoom(code) {
     },
     queue: null, // nicks na fila, quando o Roblox informa
     votingActive: false,
+    allowNoPrefix: false, // o Roblox liga pelo /poll: nick sem comando
     votes: new Map(), // usuario do TikTok -> 'approve' | 'reject'
     supremo: new Map(), // nick em minusculas -> { nick, count }
     userNicks: new Map(), // @ do TikTok (minusculo) -> nick do Roblox
@@ -515,7 +522,7 @@ function buildRanking(room, field, withPix) {
     if (points <= 0) continue;
     const viewerId = u.viewerId || '';
     const nick = u.robloxNick || room.userNicks.get(viewerId.toLowerCase()) || null;
-    add((nick || viewerId).toLowerCase(), nick || viewerId, viewerId, points, points);
+    add((nick || viewerId).toLowerCase(), nick || u.displayName || viewerId, viewerId, points, points);
   }
   if (withPix) {
     for (const [key, p] of room.supremo) {
@@ -559,6 +566,16 @@ function parseNickCommand(text) {
     if (ROBLOX_NICK_RE.test(token)) return { isCmd: true, nick: token };
   }
   return { isCmd: true, nick: null };
+}
+
+// Modo sem prefixo: a mensagem inteira precisa ser uma unica palavra que pareca um nick.
+function parseBareNick(text) {
+  const word = String(text || '').trim();
+  if (!ROBLOX_NICK_RE.test(word)) return null;
+  const lower = word.toLowerCase();
+  if (NO_PREFIX_IGNORE.has(lower) || APPROVE_WORDS.has(lower) || REJECT_WORDS.has(lower)) return null;
+  if (/^(\d+|k+|(rs)+|(ha)+h?)$/.test(lower)) return null; // numeros e risadas
+  return word;
 }
 
 // ============ TIKTOK ============
@@ -638,10 +655,11 @@ function onChat(room, data) {
     }
   }
 
-  // So vale o comando explicito: !Nome, .Nome, /Nome, !nick Nome, nick Nome ou nick:Nome.
+  // Comando explicito (!Nome, .Nome, /Nome, !nick Nome, nick Nome ou nick:Nome) tem prioridade.
   const cmd = tierNick ? { isCmd: true, nick: tierNick } : parseNickCommand(text);
-  if (!cmd.isCmd) return;
-  const nick = cmd.nick;
+  const bareNick = !cmd.isCmd && room.allowNoPrefix ? parseBareNick(text) : null;
+  if (!cmd.isCmd && !bareNick) return;
+  const nick = bareNick || cmd.nick;
   if (!nick) {
     console.log(`[!nick ignorado] nick invalido: ${JSON.stringify(text)}`);
     return;
@@ -656,6 +674,10 @@ function onChat(room, data) {
 
   const now = Date.now();
   const oldNick = user.robloxNick;
+
+  // Sem prefixo nunca troca o nick de quem esta na fila ou ja apoiou: para trocar, use !nick.
+  if (bareNick && oldNick && oldNick.toLowerCase() !== nick.toLowerCase()
+    && (user.gifts > 0 || user.hasVip || isWaiting(room, user))) return;
 
   // Nick diferente de quem ja esta na fila ou ja mandou presente: troca na hora, sem cooldown.
   if (oldNick && oldNick.toLowerCase() !== nick.toLowerCase() && (isWaiting(room, user) || user.gifts > 0)) {
@@ -1207,15 +1229,24 @@ function explicitNick(text) {
   return parseNickCommand(text).nick || (/(?:^|\s)@([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/.exec(text) || [])[1] || null;
 }
 
+// Nivel do Super Chat pelas metas (em R$) que o Roblox envia no /poll.
+function superChatTier(goals, reais) {
+  if (reais >= goals.galaxy) return 'VIP_Galaxia';
+  if (reais >= goals.high) return 'VIP_Portal';
+  if (reais >= goals.mid) return 'VIP_Raio';
+  if (reais >= goals.low) return 'VIP';
+  return null;
+}
+
 function onSuperChat(room, user, viewerId, text, amount) {
   const { value, isBrl } = parseSuperChatAmount(amount);
   if (!Number.isFinite(value) || value <= 0) {
     log(`[sala ${room.code}] Super Chat sem valor legivel: ${JSON.stringify(amount)}`);
     return;
   }
-  // Outras moedas nao sao comparaveis com reais (ex.: 500 ienes): valem o nivel minimo (R$ 1).
+  // Outras moedas nao sao comparaveis com reais (ex.: 500 ienes): valem o nivel minimo (VIP).
   const reais = isBrl ? value : 1;
-  const tier = PIX_TIERS.find(([min]) => reais >= min);
+  const tier = isBrl ? superChatTier(room.goals, reais) : 'VIP';
   const points = Math.max(10, Math.round(reais * 10));
   // Ordem: comando na mensagem, nick ja cadastrado, primeira palavra valida (como no LivePix).
   const nick = explicitNick(text) || user.robloxNick || extractNick(text);
@@ -1223,7 +1254,7 @@ function onSuperChat(room, user, viewerId, text, amount) {
 
   if (!nick) {
     // Guarda o credito; sai quando a pessoa mandar !SeuNick.
-    if (tier && user.pendingVip.length < MAX_PENDING_VIP) user.pendingVip.push(tier[1]);
+    if (tier && user.pendingVip.length < MAX_PENDING_VIP) user.pendingVip.push(tier);
     user.ytPendingPoints = (user.ytPendingPoints || 0) + points;
     user.hasVip = true;
     return;
@@ -1232,11 +1263,11 @@ function onSuperChat(room, user, viewerId, text, amount) {
   room.userNicks.set(viewerId.toLowerCase(), nick);
   addSupremo(room, nick, points);
   if (tier) {
-    pushEvent(room, nick, tier[1]);
+    pushEvent(room, nick, tier);
     user.hasVip = true;
     user.lastEntryAt = Date.now();
   } else {
-    log(`[sala ${room.code}] Super Chat abaixo de R$ 1,00: so conta no ranking`);
+    log(`[sala ${room.code}] Super Chat abaixo da meta minima (R$ ${room.goals.low}): so conta no ranking`);
   }
 }
 
@@ -1251,6 +1282,8 @@ function onYouTubeChat(room, chatItem) {
 
   const user = getUser(room, viewerId);
   if (!user) return;
+  user.chats = (user.chats || 0) + 1; // Ranking Top Chat (inclui Super Chat)
+  user.displayName = String(author.name || '').slice(0, 60); // exibido enquanto nao ha nick
 
   if (chatItem.superchat) {
     countVote(room, viewerId, text);
@@ -1504,6 +1537,8 @@ function handlePoll(req, res) {
     ? new Set(body.queue.slice(0, 500).map((n) => String(n).toLowerCase()))
     : null;
 
+  room.allowNoPrefix = body.allowNoPrefix === true;
+
   room.votingActive = body.votingActive === true;
   if (!room.votingActive) room.votes.clear();
 
@@ -1525,6 +1560,7 @@ function handlePoll(req, res) {
 
   const topLikes = buildRanking(room, 'likes', false);
   const topGifts = buildRanking(room, 'gifts', true); // presentes + LivePix
+  const topChat = buildRanking(room, 'chats', false);
   const pick = (list) => (list.length ? { nick: list[0].user, count: list[0].points, tiktokUser: list[0].tiktokUser } : null);
 
   for (const ev of batch) {
@@ -1558,6 +1594,7 @@ function handlePoll(req, res) {
     topGifts,
     topSupremo: topGifts,
     topPresentes: topGifts,
+    topChat,
     votes: tallyVotes(room),
     tiktokConnected: Boolean(room.conn || room.ytConn),
     dual: room.dual,
