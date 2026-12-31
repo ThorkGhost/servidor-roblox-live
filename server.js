@@ -147,7 +147,7 @@ const CREATOR_TIERS = new Map([
   ['galaxia', 'VIP_Galaxia'],
 ]);
 const MAX_LIVEPIX_TOKENS = 100;
-const VERSION_TAG = 'ponte-v9';
+const VERSION_TAG = 'ponte-v10';
 const FOLLOW_MIN_GAP_MS = 3 * 1000; // no maximo 1 evento de follow a cada 3 s por sala
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
@@ -2101,6 +2101,72 @@ async function handleCheck(req, res) {
   }
 }
 
+// ============ SIMULADOR DE CHAT (menu ADM do jogo) ============
+// Usa as MESMAS funcoes da live (onChat, onGift, onLike, onSocial) numa sala separada,
+// que nao ocupa vaga, nao conecta no TikTok e nao mexe nos rankings da live real.
+const sims = new Map(); // roomCode -> sala de teste
+const MAX_SIMS = 20;
+
+function handleSimulate(req, res) {
+  if (!keyOk(req)) return fail(res, 'chave invalida');
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const code = String(body.roomCode || '').trim().toUpperCase();
+  if (!ROOM_RE.test(code)) return fail(res, 'roomCode invalido');
+
+  let room = sims.get(code);
+  if (!room || body.reset === true) {
+    if (room) clearFollow(room);
+    if (!room && sims.size >= MAX_SIMS) {
+      const oldest = sims.keys().next().value;
+      clearFollow(sims.get(oldest));
+      sims.delete(oldest);
+    }
+    room = createRoom(code);
+    room.tiktok = 'simulador';
+    sims.set(code, room);
+  }
+  if (body.reset === true) return res.status(200).json({ ok: true, events: [] });
+
+  const goal = (v, d) => {
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) && n >= 1 ? Math.min(n, MAX_GOAL) : d;
+  };
+  const low = goal(body.goal, DEFAULT_GOAL);
+  const mid = Math.max(low, goal(body.goalMid, DEFAULT_GOAL_MID));
+  const high = Math.max(mid, goal(body.goalHigh, DEFAULT_GOAL_HIGH));
+  room.goals = { low, mid, high, galaxy: Math.max(high, goal(body.goalGalaxy, DEFAULT_GOAL_GALAXY)) };
+  room.queue = Array.isArray(body.queue) ? new Set(body.queue.slice(0, 500).map((n) => String(n).toLowerCase())) : null;
+  room.allowNoPrefix = body.allowNoPrefix === true;
+  room.votingActive = body.votingActive === true;
+  if (!room.votingActive) room.votes.clear();
+  const raffle = body.raffleActive === true;
+  if (raffle && !room.raffleActive) room.raffleEntries = new Map();
+  room.raffleActive = raffle;
+
+  const id = String(body.user || '').trim().replace(/^@+/, '').slice(0, 40);
+  if (!id) return fail(res, 'informe o @ de quem envia');
+  const user = { displayId: id, uniqueId: id, nickname: id };
+  const amount = Math.min(Math.max(Math.floor(Number(body.amount)) || 1, 1), MAX_GOAL);
+
+  if (body.kind === 'gift') onGift(room, { user, giftDetails: { giftName: 'Simulado' }, diamondCount: amount, repeatCount: 1 });
+  else if (body.kind === 'like') onLike(room, { user, likeCount: amount });
+  else if (body.kind === 'follow') onSocial(room, { user, displayType: 'follow' });
+  else onChat(room, { user, comment: String(body.message || '').slice(0, 300) });
+
+  const events = room.events.splice(0, MAX_EVENTS_PER_RESPONSE).map((ev) => ({
+    ...ev,
+    id: `sim_${ev.seq}`,
+    nick: ev.type === 'follow' ? ev.user : ev.type === 'grant_influencer' || ev.type === 'creator_cmd' ? undefined : ev.nick,
+  }));
+  const viewer = room.users.get(id.toLowerCase());
+  return res.status(200).json({
+    ok: true,
+    events,
+    votes: tallyVotes(room),
+    viewer: viewer ? { nick: viewer.robloxNick, diamonds: viewer.gifts, likes: viewer.likes } : null,
+  });
+}
+
 // ============ APP ============
 const app = express();
 app.disable('x-powered-by');
@@ -2117,6 +2183,7 @@ app.post('/poll', handlePoll);
 app.post('/connect', handleConnect);
 app.post('/disconnect', handleDisconnect);
 app.get('/check', handleCheck);
+app.post('/simulate', handleSimulate);
 
 app.get('/webhook/:roomCode', (req, res) => {
   res.status(200).json({ ok: true });
@@ -2126,7 +2193,7 @@ app.post('/webhook/:roomCode', handleWebhook);
 // JSON quebrado ou corpo grande demais
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
-  if (['/', '/poll', '/connect', '/disconnect'].includes(req.path)) return fail(res, 'JSON invalido');
+  if (['/', '/poll', '/connect', '/disconnect', '/simulate'].includes(req.path)) return fail(res, 'JSON invalido');
   return res.status(400).json({ ok: false, error: 'requisicao invalida' });
 });
 
