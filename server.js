@@ -147,7 +147,7 @@ const CREATOR_TIERS = new Map([
   ['galaxia', 'VIP_Galaxia'],
 ]);
 const MAX_LIVEPIX_TOKENS = 100;
-const VERSION_TAG = 'ponte-v10';
+const VERSION_TAG = 'ponte-v11';
 const FOLLOW_MIN_GAP_MS = 3 * 1000; // no maximo 1 evento de follow a cada 3 s por sala
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
@@ -869,6 +869,10 @@ async function connectRoom(room) {
   });
   conn.on('like', (data) => {
     if (current()) onLike(room, data);
+  });
+  // A biblioteca 2.x entrega o "seguiu" no evento 'follow' (ele NAO passa pelo 'social').
+  conn.on('follow', (data) => {
+    if (current()) onSocial(room, { ...data, displayType: 'follow' });
   });
   conn.on('social', (data) => {
     if (current()) onSocial(room, data);
