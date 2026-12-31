@@ -92,6 +92,7 @@ if (SIGN_API_KEY) SignConfig.apiKey = SIGN_API_KEY;
 const IDLE_MS = 3 * 60 * 1000; // sala sem polling do Roblox por 3 min e encerrada
 const SWEEP_MS = 30 * 1000; // frequencia da limpeza de salas ociosas
 const NICK_COOLDOWN_MS = 120 * 1000; // cooldown para entrar de novo na fila comum
+const REFRESH_COOLDOWN_MS = 30 * 1000; // intervalo entre pedidos de atualizar a skin
 const MAX_EVENTS_PER_RESPONSE = 10;
 const MAX_BUFFERED_EVENTS = 200;
 const MAX_USERS_PER_ROOM = 20000; // curtidas tambem registram usuarios
@@ -735,7 +736,14 @@ function onChat(room, data) {
     pushEvent(room, nick, 'UpdateNick', { oldNick, newNick: nick, viewerId });
     return;
   }
-  if (oldNick && oldNick.toLowerCase() === nick.toLowerCase() && isWaiting(room, user)) return; // mesmo nick
+  // Mesmo nick de quem ainda espera: pede ao jogo para atualizar a skin, sem mexer na posicao.
+  if (oldNick && oldNick.toLowerCase() === nick.toLowerCase() && isWaiting(room, user)) {
+    if (now - (user.lastRefreshAt || 0) >= REFRESH_COOLDOWN_MS) {
+      user.lastRefreshAt = now;
+      pushEvent(room, nick, 'refreshskin');
+    }
+    return;
+  }
 
   // Nova entrada: VIPs e o dono da live nao tem cooldown.
   const isStreamer = viewerId.toLowerCase() === String(room.tiktok).toLowerCase();
