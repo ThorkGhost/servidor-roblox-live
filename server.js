@@ -126,6 +126,7 @@ const CONN_SWEEP_MS = 60 * 1000; // frequencia da limpeza de conexoes ociosas
 const OFFLINE_MSG = 'Live offline ou usuário não encontrado';
 const NOT_FOUND_MSG = 'Perfil não encontrado';
 const ROOM_IN_USE_MSG = 'Esse código já está em uso';
+const HANDLE_IN_USE_MSG = 'Essa live já está conectada em outro servidor';
 
 const ROOM_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const TIKTOK_RE = /^[A-Za-z0-9_.]{1,40}$/;
@@ -147,7 +148,7 @@ const CREATOR_TIERS = new Map([
   ['galaxia', 'VIP_Galaxia'],
 ]);
 const MAX_LIVEPIX_TOKENS = 100;
-const VERSION_TAG = 'ponte-v11';
+const VERSION_TAG = 'ponte-v12';
 const FOLLOW_MIN_GAP_MS = 3 * 1000; // no maximo 1 evento de follow a cada 3 s por sala
 const CHAT_SAMPLE = 5; // quantos comentarios mostrar no log a cada conexao
 
@@ -339,6 +340,19 @@ function roomConflict(room, body) {
   if (jobId && room.jobId && jobId !== room.jobId) return true;
   const userId = readUserId(body);
   return Boolean(userId && room.userId && userId !== room.userId);
+}
+
+// O mesmo @ ja esta ligado e ativo por OUTRA conta Roblox? O dono do jogo sempre pode assumir.
+function handleTaken(code, handleKey, body) {
+  if (!handleKey || body.isOwner === true) return false;
+  const userId = readUserId(body);
+  for (const other of rooms.values()) {
+    if (other.code === code || !other.everConnected || !other.tiktok) continue;
+    if (other.tiktok.toLowerCase() !== handleKey) continue;
+    if (Date.now() - other.lastPoll >= STALE_ROOM_MS) continue;
+    if (!userId || other.userId !== userId) return true;
+  }
+  return false;
 }
 
 // ============ TRAVA DE VAGAS (1 dono + 5 gratuitas + 5 Passe Criador) ============
@@ -911,6 +925,7 @@ async function connectRoom(room) {
       return { ok: false, error: 'conexao substituida' };
     }
     room.conn = conn;
+    room.everConnected = true;
     room.retryDelay = RETRY_MIN_MS;
     log(`[sala ${room.code}] conectado na live de @${handle}`);
     return { ok: true };
@@ -1305,8 +1320,8 @@ function onSuperChat(room, user, viewerId, text, amount) {
   const reais = isBrl ? value : 1;
   const tier = isBrl ? superChatTier(room.goals, reais) : 'VIP';
   const points = Math.max(10, Math.round(reais * 10));
-  // Ordem: comando na mensagem, nick ja cadastrado, primeira palavra valida (como no LivePix).
-  const nick = explicitNick(text) || user.robloxNick || extractNick(text);
+  // Ordem: comando na mensagem, depois nick ja cadastrado. Palavra solta nao vira nick.
+  const nick = explicitNick(text) || user.robloxNick;
   log(`[sala ${room.code}] Super Chat ${amount} | nick: ${nick || '(ainda sem nick)'}`);
 
   if (!nick) {
@@ -1448,6 +1463,7 @@ async function connectYouTube(room, extra = false) {
       return { ok: false, error: 'conexao substituida' };
     }
     room[connKey] = liveChat;
+    room.everConnected = true;
     log(`[sala ${room.code}] conectado na live do YouTube ${target.label}`);
     return { ok: true };
   } catch (err) {
@@ -1498,6 +1514,7 @@ function switchTiktok(room, handle) {
   room.lpFromEnv = false;
   room.nextRetryAt = 0;
   room.retryDelay = RETRY_MIN_MS;
+  room.everConnected = false;
   room.tiktok = handle;
   room.platform = 'tiktok';
   room.yt = null;
@@ -1558,6 +1575,10 @@ function handlePoll(req, res) {
   if (old && (!handle || old.handle === key || old.handle.startsWith('yt:'))) {
     old.lastPoll = Date.now();
     return fail(res, 'sala substituida por outra mais nova');
+  }
+
+  if ((!known || !known.tiktok || known.tiktok.toLowerCase() !== key) && handleTaken(code, key, body)) {
+    return fail(res, HANDLE_IN_USE_MSG);
   }
 
   // Sala nova criada pelo poll tambem passa pela trava de vagas.
@@ -1778,31 +1799,7 @@ async function fetchLivepixResource(creds, id) {
 // ============ WEBHOOK DO LIVEPIX ============
 const RESOURCE_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
 
-// Extrai o nick do Roblox da mensagem, ignorando valores e textos extras.
-function extractNick(message) {
-  const text = String(message || '').slice(0, 500);
-
-  // 1) comando explicito: !nick Nick ou /nick Nick
-  let m = /(?:^|\s)[!/]nick\s+@?([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/i.exec(text);
-  if (m) return m[1];
-
-  // 2) @Nick (nao pega e-mails)
-  m = /(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/.exec(text);
-  if (m) return m[1];
-
-  // 3) primeira palavra que seja um nick Roblox valido (pula numeros e valores em dinheiro)
-  for (const raw of text.split(/\s+/)) {
-    const token = raw.replace(/^[^A-Za-z0-9_]+|[^A-Za-z0-9_]+$/g, '');
-    if (!token) continue;
-    if (/^\d+$/.test(token)) continue;
-    if (/^r\$?$/i.test(token)) continue;
-    if (ROBLOX_NICK_RE.test(token)) return token;
-  }
-  return null;
-}
-
 // Nick do Live Pix: so com prefixo (!Nome, /Nome, .Nome, @Nome ou !nick Nome).
-// (extractNick continua igual e so e usado pelo Super Chat do YouTube.)
 function extractPixNick(message) {
   const text = String(message || '').slice(0, 500);
   const patterns = [
@@ -1833,6 +1830,8 @@ function handlePixFix(req, res) {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const room = rooms.get(String(body.roomCode || '').trim().toUpperCase());
   if (!room) return fail(res, 'sala nao conectada');
+  // So o servidor Roblox que ligou a sala corrige Pix.
+  if (room.jobId && readJobId(body) !== room.jobId) return fail(res, ROOM_IN_USE_MSG);
   const clean = (v) => String(v || '').trim().replace(/^[!/.@]+/, '');
   const newNick = clean(body.newNick);
   const oldNick = clean(body.oldNick);
@@ -1973,6 +1972,7 @@ async function handleConnect(req, res) {
     const isPriorityVip = body.isPriorityVip === true;
     // Conferido depois do await acima e antes de qualquer alteracao em salas.
     if (roomConflict(rooms.get(code), body)) return fail(res, ROOM_IN_USE_MSG);
+    if (handleTaken(code, key, body)) return fail(res, HANDLE_IN_USE_MSG);
     const gate = admitRoom(code, key, isOwner, isPriorityVip);
     if (!gate.ok) return res.status(200).json(gate.body);
 
@@ -1994,6 +1994,8 @@ async function handleConnect(req, res) {
 
     // Confere de novo: outro servidor pode ter assumido o codigo durante o await acima.
     if (roomConflict(rooms.get(code), body)) return fail(res, ROOM_IN_USE_MSG);
+
+    if (handleTaken(code, key, body)) return fail(res, HANDLE_IN_USE_MSG);
 
     // Outra sala no mesmo @ e encerrada (evita conexao duplicada).
     replaceRooms(code, key);
