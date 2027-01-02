@@ -253,6 +253,7 @@ function createRoom(code) {
     lpClientSecret: '',
     lpFromEnv: false, // true quando vieram das variaveis do dono
     seenWebhook: new Set(),
+    pendingPix: [], // Live Pix sem nick com prefixo: { id, value }, aguardando correcao do dono
     pendingWebhook: new Set(), // IDs do LivePix sendo consultados agora
     stats: { frames: 0, messages: 0, chats: 0 },
     follow: { lastAt: 0, pending: null, timer: null }, // limite de 1 follow a cada 3 s
@@ -748,6 +749,12 @@ function onChat(room, data) {
   // Nova entrada: VIPs e o dono da live nao tem cooldown.
   const isStreamer = viewerId.toLowerCase() === String(room.tiktok).toLowerCase();
   if (!isStreamer && !user.hasVip && now - user.lastCommonAt < NICK_COOLDOWN_MS) {
+    // Mesmo nick repetido no cooldown: vira pedido de atualizar a skin.
+    if (oldNick && oldNick.toLowerCase() === nick.toLowerCase() && now - (user.lastRefreshAt || 0) >= REFRESH_COOLDOWN_MS) {
+      user.lastRefreshAt = now;
+      pushEvent(room, nick, 'refreshskin');
+      return;
+    }
     console.log(`[!nick ignorado] @${viewerId} em cooldown de 2 min (nick ${nick})`);
     return;
   }
@@ -1794,6 +1801,70 @@ function extractNick(message) {
   return null;
 }
 
+// Nick do Live Pix: so com prefixo (!Nome, /Nome, .Nome, @Nome ou !nick Nome).
+// (extractNick continua igual e so e usado pelo Super Chat do YouTube.)
+function extractPixNick(message) {
+  const text = String(message || '').slice(0, 500);
+  const patterns = [
+    /(?:^|\s)[!/.]nick(?:\s*:\s*|\s+)@?([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/i,
+    /(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/,
+    /(?:^|\s)[!/.]([A-Za-z0-9_]{3,20})(?![A-Za-z0-9_])/,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(text);
+    if (m && m[1].toLowerCase() !== 'nick' && !/^\d+$/.test(m[1])) return m[1];
+  }
+  return null;
+}
+
+function addPix(room, nick, value) {
+  addSupremo(room, nick, Math.max(10, Math.round(value * 10)));
+  const tier = PIX_TIERS.find(([min]) => value >= min);
+  if (tier) pushEvent(room, nick, tier[1]);
+}
+
+// Correcao manual pelo menu do dono:
+//   newNick + oldNick          -> troca o nick (fila, pontos e gigante)
+//   newNick + oldNick + value  -> troca e garante a entrada (quando o nick errado nem entrou)
+//   newNick                    -> entrega o Live Pix pendente mais antigo
+//   newNick + value            -> lancamento manual, se nao houver pendente
+function handlePixFix(req, res) {
+  if (!keyOk(req)) return fail(res, 'chave invalida');
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const room = rooms.get(String(body.roomCode || '').trim().toUpperCase());
+  if (!room) return fail(res, 'sala nao conectada');
+  const clean = (v) => String(v || '').trim().replace(/^[!/.@]+/, '');
+  const newNick = clean(body.newNick);
+  const oldNick = clean(body.oldNick);
+  const value = Number(body.value) > 0 ? Math.min(Number(body.value), 10000) : 0;
+  if (!ROBLOX_NICK_RE.test(newNick)) return fail(res, 'nick certo invalido');
+
+  let message;
+  if (oldNick) {
+    if (!ROBLOX_NICK_RE.test(oldNick)) return fail(res, 'nick errado invalido');
+    if (oldNick.toLowerCase() === newNick.toLowerCase()) return fail(res, 'os dois nicks sao iguais');
+    const moved = room.supremo.get(oldNick.toLowerCase());
+    room.supremo.delete(oldNick.toLowerCase());
+    if (moved) addSupremo(room, newNick, moved.count);
+    else if (value) addSupremo(room, newNick, Math.max(10, Math.round(value * 10)));
+    pushEvent(room, newNick, 'UpdateNick', { oldNick, newNick });
+    const tier = value && PIX_TIERS.find(([min]) => value >= min);
+    if (tier) pushEvent(room, newNick, tier[1]);
+    message = `Troca enviada: ${oldNick} -> ${newNick}`;
+  } else if (room.pendingPix.length) {
+    const pix = room.pendingPix.shift();
+    addPix(room, newNick, pix.value);
+    message = `Pix de R$ ${pix.value.toFixed(2)} entregue para ${newNick}`;
+  } else if (value) {
+    addPix(room, newNick, value);
+    message = `Lancado R$ ${value.toFixed(2)} para ${newNick}`;
+  } else {
+    return fail(res, 'nao ha Pix pendente: preencha o valor');
+  }
+  log(`[sala ${room.code}] correcao do dono: ${message}`);
+  return res.status(200).json({ ok: true, message, pending: room.pendingPix.length });
+}
+
 // O webhook so traz o ID: a mensagem e o valor vem da API, nunca do corpo recebido.
 // Responder 4xx/5xx faz o LivePix reenviar, entao falhas temporarias devolvem 503.
 async function handleWebhook(req, res) {
@@ -1839,14 +1910,12 @@ async function handleWebhook(req, res) {
   }
 
   // Pagamento sem mensagem nao marca o ID: o aviso da mensagem ainda pode chegar.
-  const nick = extractNick(data.message);
-  if (!nick) {
-    log(`[sala ${code}] LivePix ${id} sem nick valido na mensagem`);
-    return res.status(200).json({ ok: true, ignored: true });
-  }
+  const nick = extractPixNick(data.message);
+  // Sem nick e sem campo de mensagem (so o pagamento): o aviso da mensagem ainda pode chegar.
+  if (!nick && typeof data.message !== 'string') return res.status(200).json({ ok: true, ignored: true });
   const value = Number(data.amount) / 100; // a API informa centavos
   if (!Number.isFinite(value) || value <= 0) {
-    log(`[sala ${code}] LivePix ${id} sem valor valido (nick ${nick})`);
+    log(`[sala ${code}] LivePix ${id} sem valor valido`);
     return res.status(200).json({ ok: true, ignored: true });
   }
 
@@ -1859,14 +1928,12 @@ async function handleWebhook(req, res) {
     room.seenWebhook.delete(room.seenWebhook.values().next().value);
   }
 
-  const key = nick.toLowerCase();
-  const entry = room.supremo.get(key) || { nick, count: 0 };
-  entry.count += Math.max(10, Math.round(value * 10));
-  room.supremo.set(key, entry);
-
-  const tier = PIX_TIERS.find(([min]) => value >= min);
-  if (tier) pushEvent(room, nick, tier[1]);
-  else log(`[sala ${code}] R$ ${value.toFixed(2)} de ${nick}: abaixo de R$ 1,00, so conta no ranking`);
+  log(`[sala ${code}] LivePix R$ ${value.toFixed(2)} | nick: ${nick || '(PENDENTE)'} | mensagem: ${JSON.stringify(data.message)}`);
+  if (nick) addPix(room, nick, value);
+  else {
+    room.pendingPix.push({ id, value });
+    if (room.pendingPix.length > 20) room.pendingPix.shift();
+  }
   return res.status(200).json({ ok: true });
 }
 
@@ -2188,6 +2255,7 @@ app.post('/connect', handleConnect);
 app.post('/disconnect', handleDisconnect);
 app.get('/check', handleCheck);
 app.post('/simulate', handleSimulate);
+app.post('/pixfix', handlePixFix);
 
 app.get('/webhook/:roomCode', (req, res) => {
   res.status(200).json({ ok: true });
